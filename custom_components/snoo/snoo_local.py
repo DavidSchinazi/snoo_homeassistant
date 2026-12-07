@@ -1,0 +1,369 @@
+"""Dependency-free client for the SNOO Smart Sleeper's local HTTPS API.
+
+This module is vendored into the integration on purpose: it uses only the
+Python standard library (``ssl``, ``socket``, ``urllib``), so the custom
+component can be dropped into ``custom_components/snoo`` and loaded with no
+``pip install`` step — which is what makes the symlink + ``git pull`` + restart
+workflow on a Dockerised Home Assistant work.
+
+Two layers:
+
+* Cloud (one-time): :func:`cognito_login` / :func:`cognito_refresh` authenticate
+  against Happiest Baby's Amazon Cognito pool, and :func:`fetch_devices` reads
+  the account's devices to obtain, per SNOO, the ``localConnection`` block that
+  holds the long-lived local ``token`` and the device cert fingerprint
+  (``certFp``). This is the *only* time the cloud is contacted; the token it
+  returns is what unlocks the on-device API below.
+
+* Local (every command / state read): :class:`SnooLocalDevice` talks to the
+  SNOO's on-device HTTPS server on port 8443 over the LAN. ``GET /state`` is a
+  Server-Sent-Events stream; ``POST /command`` runs the device's local command
+  allowlist (start, go_to_state, sticky white noise, ...).
+
+Nothing here is Home-Assistant-specific; the HA layer wraps these calls in the
+executor and turns the SSE stream into entity updates.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import socket
+import ssl
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+# --- Happiest Baby cloud constants -----------------------------------------
+
+COGNITO_URL = "https://cognito-idp.us-east-1.amazonaws.com/"
+COGNITO_CLIENT_ID = "6kqofhc8hm394ielqdkvli0oea"
+API_BASE = "https://api-us-east-1-prod.happiestbaby.com"
+
+LOCAL_PORT = 8443
+
+# Accepted ``level`` inputs mapped to the device's state-machine state names.
+LEVELS: dict[str, str] = {
+    "baseline": "BASELINE",
+    "0": "BASELINE",
+    "1": "LEVEL1",
+    "2": "LEVEL2",
+    "3": "LEVEL3",
+    "4": "LEVEL4",
+}
+
+
+class SnooAuthError(Exception):
+    """Cloud authentication failed (bad credentials, MFA, expired refresh)."""
+
+
+class SnooLocalError(Exception):
+    """Talking to the device's local API failed."""
+
+
+# --- Cloud: mint the local token (one-time) --------------------------------
+
+
+def _cognito(auth_flow: str, params: dict[str, str]) -> dict[str, Any]:
+    body = json.dumps(
+        {
+            "AuthFlow": auth_flow,
+            "ClientId": COGNITO_CLIENT_ID,
+            "AuthParameters": params,
+        }
+    ).encode()
+    req = urllib.request.Request(
+        COGNITO_URL,
+        data=body,
+        headers={
+            "content-type": "application/x-amz-json-1.1",
+            "x-amz-target": "AWSCognitoIdentityProviderService.InitiateAuth",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:300].decode(errors="replace")
+        raise SnooAuthError(f"Cognito {exc.code}: {detail}") from exc
+    except OSError as exc:
+        raise SnooAuthError(f"Cannot reach Cognito: {exc}") from exc
+
+
+def cognito_login(email: str, password: str) -> dict[str, Any]:
+    """Log in with email + password; return the AuthenticationResult.
+
+    The result holds ``IdToken`` (used to call the Happiest Baby API) and
+    ``RefreshToken`` (store this, not the password, to re-authenticate later).
+    """
+    res = _cognito("USER_PASSWORD_AUTH", {"USERNAME": email, "PASSWORD": password})
+    if "ChallengeName" in res:
+        raise SnooAuthError(f"Account requires a challenge: {res['ChallengeName']}")
+    auth = res.get("AuthenticationResult")
+    if not auth:
+        raise SnooAuthError(f"Login failed: {json.dumps(res)[:200]}")
+    return auth
+
+
+def cognito_refresh(refresh_token: str) -> dict[str, Any]:
+    """Exchange a refresh token for a fresh AuthenticationResult (no password)."""
+    res = _cognito("REFRESH_TOKEN_AUTH", {"REFRESH_TOKEN": refresh_token})
+    auth = res.get("AuthenticationResult")
+    if not auth:
+        raise SnooAuthError(f"Refresh failed: {json.dumps(res)[:200]}")
+    # A refresh response doesn't echo the refresh token back; keep the old one.
+    auth.setdefault("RefreshToken", refresh_token)
+    return auth
+
+
+@dataclass
+class SnooDevice:
+    """A SNOO as described by the cloud, with its local-connection details."""
+
+    serial: str
+    name: str
+    device_id: str
+    local_token: str
+    cert_fp: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def sni(self) -> str:
+        """TLS server name the device presents (cert CN is ``Snoo_<id>.local``)."""
+        return f"Snoo_{self.device_id}.local"
+
+
+def fetch_devices(id_token: str) -> list[SnooDevice]:
+    """Fetch the account's SNOOs and their local-connection tokens.
+
+    ``id_token`` is the Cognito ``IdToken`` from login/refresh.
+    """
+    req = urllib.request.Request(
+        f"{API_BASE}/hds/me/v11/devices",
+        headers={"authorization": f"Bearer {id_token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:200].decode(errors="replace")
+        raise SnooAuthError(f"Device list {exc.code}: {detail}") from exc
+    except OSError as exc:
+        raise SnooAuthError(f"Cannot reach Happiest Baby API: {exc}") from exc
+
+    devices: list[SnooDevice] = []
+    for dev in data.get("snoo", []):
+        local = dev.get("localConnection") or {}
+        token = local.get("token")
+        if not token:
+            continue
+        devices.append(
+            SnooDevice(
+                serial=dev.get("serialNumber", ""),
+                name=dev.get("name", "SNOO"),
+                device_id=str(dev.get("id", "")),
+                local_token=token,
+                cert_fp=local.get("certFp", ""),
+                raw=dev,
+            )
+        )
+    return devices
+
+
+# --- Local: talk to the device on the LAN ----------------------------------
+
+
+def _cert_fingerprint_b64(der: bytes) -> str:
+    return base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+
+class SnooLocalDevice:
+    """Talks to one SNOO's on-device HTTPS API (port 8443) over the LAN.
+
+    All methods are blocking (plain sockets); the Home Assistant layer runs
+    them in the executor. ``host`` is the device IP; ``token`` is the
+    ``localConnection.token`` from :func:`fetch_devices`; ``sni`` is the TLS
+    server name (``Snoo_<id>.local``); ``cert_fp`` is the expected SHA-256
+    fingerprint of the device cert — when set, each connection is verified
+    against it (certificate pinning), which both authenticates the device and
+    removes the need for a CA the device cert doesn't chain to.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        token: str,
+        sni: str,
+        cert_fp: str = "",
+        port: int = LOCAL_PORT,
+        connect_timeout: float = 10.0,
+    ) -> None:
+        self.host = host
+        self.token = token
+        self.sni = sni
+        self.cert_fp = cert_fp
+        self.port = port
+        self.connect_timeout = connect_timeout
+        # The device cert is self-/HBI-CA-signed; we pin by fingerprint instead
+        # of trusting a CA, so disable the library's CA + hostname checks here.
+        self._ctx = ssl.create_default_context()
+        self._ctx.check_hostname = False
+        self._ctx.verify_mode = ssl.CERT_NONE
+
+    def _connect(self) -> ssl.SSLSocket:
+        raw = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
+        try:
+            sock = self._ctx.wrap_socket(raw, server_hostname=self.sni)
+        except OSError as exc:
+            raw.close()
+            raise SnooLocalError(f"TLS handshake with {self.host} failed: {exc}") from exc
+        if self.cert_fp:
+            der = sock.getpeercert(binary_form=True) or b""
+            got = _cert_fingerprint_b64(der)
+            if got.rstrip("=") != self.cert_fp.rstrip("="):
+                sock.close()
+                raise SnooLocalError(
+                    "Device certificate fingerprint mismatch "
+                    f"(expected {self.cert_fp[:12]}..., got {got[:12]}...)"
+                )
+        return sock
+
+    def _headers(self, extra: str = "") -> str:
+        return (
+            f"Host: {self.sni}\r\n"
+            f"X-Auth-Token: {self.token}\r\n"
+            f"{extra}"
+        )
+
+    def send_command(self, command: str, **extra: Any) -> dict[str, Any]:
+        """POST a command to the device's local allowlist.
+
+        Returns ``{"status": <http code>, "body": <text>}``; raises
+        :class:`SnooLocalError` on a non-2xx response.
+        """
+        payload = {"command": command, **extra}
+        body = json.dumps(payload).encode()
+        sock = self._connect()
+        try:
+            request = (
+                "POST /command HTTP/1.1\r\n"
+                + self._headers(
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n"
+                )
+                + "\r\n"
+            ).encode() + body
+            sock.sendall(request)
+            sock.settimeout(6)
+            buf = b""
+            try:
+                while len(buf) < 2000:
+                    chunk = sock.recv(2000)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except socket.timeout:
+                pass
+        finally:
+            sock.close()
+
+        status_line = buf.split(b"\r\n", 1)[0].decode(errors="replace")
+        text = buf.split(b"\r\n\r\n", 1)[-1].decode(errors="replace").strip()
+        code = 0
+        parts = status_line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            code = int(parts[1])
+        if not 200 <= code < 300:
+            raise SnooLocalError(f"{command} -> {status_line} {text}")
+        return {"status": code, "body": text}
+
+    def get_state(self, timeout: float = 8.0) -> dict[str, Any]:
+        """Return a single current-state snapshot (reads one SSE event)."""
+        for state in self.stream_state(read_timeout=2.0, idle_limit=timeout):
+            return state
+        raise SnooLocalError("No state received from device")
+
+    def stream_state(
+        self, read_timeout: float = 2.0, idle_limit: float | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Yield decoded state dicts from the device's ``/state`` SSE stream.
+
+        Runs until the socket closes or (when ``idle_limit`` is set) that many
+        seconds pass with no complete event. The HA layer calls this in a
+        dedicated executor thread and pushes each yielded dict to the entities.
+        """
+        import time
+
+        sock = self._connect()
+        request = (
+            "GET /state HTTP/1.1\r\n"
+            + self._headers(
+                "Accept: text/event-stream\r\n"
+                "Connection: keep-alive\r\n"
+            )
+            + "\r\n"
+        ).encode()
+        sock.sendall(request)
+        sock.settimeout(read_timeout)
+        buf = b""
+        headers_done = False
+        last = time.monotonic()
+        try:
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    last = time.monotonic()
+                except socket.timeout:
+                    if idle_limit is not None and time.monotonic() - last > idle_limit:
+                        break
+                    continue
+                if not headers_done and b"\r\n\r\n" in buf:
+                    buf = buf.split(b"\r\n\r\n", 1)[1]
+                    headers_done = True
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if line.startswith(b"data:"):
+                        try:
+                            yield json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+        finally:
+            sock.close()
+
+    # -- Convenience wrappers over the local command allowlist --------------
+
+    def start(self) -> dict[str, Any]:
+        """Start a soothing session."""
+        return self.send_command("start_snoo")
+
+    def stop(self) -> dict[str, Any]:
+        """Stop / return to idle."""
+        return self.send_command("go_to_state", state="ONLINE")
+
+    def go_to_state(self, state: str) -> dict[str, Any]:
+        """Transition to a named state-machine state."""
+        return self.send_command("go_to_state", state=state)
+
+    def set_level(self, level: str) -> dict[str, Any]:
+        """Set the soothing level. ``level`` is one of :data:`LEVELS`' keys."""
+        key = str(level).lower()
+        if key not in LEVELS:
+            raise SnooLocalError(f"Unknown level {level!r}; use {sorted(LEVELS)}")
+        return self.go_to_state(LEVELS[key])
+
+    def weaning_baseline(self) -> dict[str, Any]:
+        """Go to the weaning baseline."""
+        return self.go_to_state("WEANING_BASELINE")
+
+    def set_white_noise(self, on: bool) -> dict[str, Any]:
+        """Turn sticky white noise on or off."""
+        return self.send_command(
+            "set_sticky_white_noise", sticky_white_noise="on" if on else "off"
+        )

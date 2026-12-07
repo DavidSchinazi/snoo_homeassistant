@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Never commit secrets or captured device/account data
+*.secret
+auth.json
+device.json
+devices.json
+.snoo_auth.json
+.snoo_ha/
+snoo_token*
+*.flows
+*.pcap
+
+# Editor / OS cruft
+.DS_Store
+.idea/
+.vscode/
