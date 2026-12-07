@@ -1,45 +1,38 @@
-"""Base entity for the SNOO integration."""
+"""Base entity for the Snoo integration."""
 
-from __future__ import annotations
-
-from typing import Any
+from typing import override
 
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER, MODEL
+from .const import DOMAIN
 from .coordinator import SnooCoordinator
 
 
-def as_bool(value: Any) -> bool:
-    """Coerce a device field to bool (handles true booleans and "on"/"true")."""
-    if isinstance(value, str):
-        return value.strip().lower() in ("on", "true", "1", "yes", "active")
-    return bool(value)
-
-
-class SnooLocalEntity(CoordinatorEntity[SnooCoordinator]):
-    """Common device info + state access for SNOO entities.
-
-    Works with either coordinator channel (LAN or cloud): both expose the same
-    normalized ``coordinator.data`` and the same command methods.
-    """
+class SnooDescriptionEntity(CoordinatorEntity[SnooCoordinator]):
+    """Defines an Snoo entity that uses a description."""
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator: SnooCoordinator, key: str) -> None:
+    def __init__(
+        self, coordinator: SnooCoordinator, description: EntityDescription
+    ) -> None:
+        """Initialize the Snoo entity."""
         super().__init__(coordinator)
-        serial = coordinator.device_unique_id
-        self._attr_unique_id = f"{serial}_{key}"
+        self.device = coordinator.device
+        self.entity_description = description
+        self._attr_unique_id = f"{coordinator.device_unique_id}_{description.key}"
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, serial)},
-            name=coordinator.device.name,
-            manufacturer=MANUFACTURER,
-            model=MODEL,
-            serial_number=serial,
+            identifiers={(DOMAIN, coordinator.device_unique_id)},
+            name=self.device.name,
+            manufacturer="Happiest Baby",
+            model="Snoo",
+            serial_number=self.device.serialNumber,
         )
 
     @property
-    def _state_machine(self) -> dict[str, Any]:
-        """The device's current ``state_machine`` block (or empty)."""
-        return (self.coordinator.data or {}).get("state_machine", {})
+    @override
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self.coordinator.data is not None and super().available

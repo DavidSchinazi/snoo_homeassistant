@@ -1,125 +1,134 @@
-"""Config flow for the local SNOO integration.
-
-One entry per Happiest Baby account. The username and password are stored and
-used to authenticate at every startup (and re-collected by a reauth step when
-they stop working). The entry owns every SNOO on that account — so, since prod
-and debug units can live on separate accounts, signing in with one account
-never touches another's devices. Local tokens, cert fingerprints and mDNS names
-are fetched fresh from the cloud at setup, never persisted.
-"""
-
-from __future__ import annotations
+"""Config flow for the Happiest Baby Snoo integration."""
 
 from collections.abc import Mapping
-from typing import Any
+import logging
+from typing import Any, override
 
-import voluptuous as vol
+import jwt
+import probatio
+from python_snoo.exceptions import InvalidSnooAuth, SnooAuthException
+from python_snoo.snoo import Snoo
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
-from .const import DOMAIN, LOGGER
-from .snoo_local import SnooAuthError, SnooDevice, cognito_login, fetch_devices
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+STEP_USER_DATA_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_USERNAME): str,
+        probatio.Required(probatio.Secret(CONF_PASSWORD)): str,
+    }
+)
+
+STEP_REAUTH_DATA_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(probatio.Secret(CONF_PASSWORD)): str,
+    }
+)
 
 
-class SnooLocalConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for a locally-controlled SNOO account."""
+class SnooConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle a config flow for Happiest Baby Snoo."""
 
     VERSION = 1
 
-    def __init__(self) -> None:
-        self._username: str = ""
-        self._password: str = ""
-        self._devices: list[SnooDevice] = []
+    async def _async_validate_credentials(
+        self, username: str, password: str
+    ) -> tuple[str | None, dict[str, str]]:
+        """Validate the credentials and return the user uuid and errors."""
+        hub = Snoo(
+            email=username,
+            password=password,
+            clientsession=async_get_clientsession(self.hass),
+        )
+        try:
+            tokens = await hub.authorize()
+        except SnooAuthException:
+            return None, {"base": "cannot_connect"}
+        except InvalidSnooAuth:
+            return None, {"base": "invalid_auth"}
+        except Exception:
+            _LOGGER.exception("Unexpected exception")
+            return None, {"base": "unknown"}
+        # Authorizing starts a token refresh task that only disconnect cancels
+        await hub.disconnect()
+        user_uuid: str = jwt.decode(
+            tokens.aws_access, options={"verify_signature": False}
+        )["username"]
+        return user_uuid, {}
+
+    @override
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the initial step."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_uuid, errors = await self._async_validate_credentials(
+                user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
+            )
+            if user_uuid is not None:
+                await self.async_set_unique_id(user_uuid)
+                self._abort_if_unique_id_configured()
+
+                return self.async_create_entry(
+                    title=user_input[CONF_USERNAME], data=user_input
+                )
+
+        return self.async_show_form(
+            step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
+        )
 
     async def async_step_zeroconf(
         self, discovery_info: ZeroconfServiceInfo
     ) -> ConfigFlowResult:
-        """Handle a SNOO discovered on the LAN via mDNS.
+        """Handle a SNOO discovered on the local network.
 
-        We can't tell which Happiest Baby account owns the device without signing
-        in, so clicking "Add" just opens the normal account ("hub") login form;
-        that entry then owns this SNOO and any other SNOO on the same account.
+        The integration is account-scoped: one config entry per Happiest Baby
+        account covers every SNOO on it, and the account cannot be derived from
+        mDNS. So discovery only surfaces the login form (deduplicated per
+        advertised device), and does nothing once an account is configured.
         """
-        instance = discovery_info.name.split(".", 1)[0]  # e.g. "Snoo_3286"
-        mdns_id = instance.rsplit("_", 1)[-1] if "_" in instance else instance
-        # Dedupe repeated announcements of the same device into one flow; an
-        # already-configured account is caught at the login step instead.
-        await self.async_set_unique_id(mdns_id)
-        self.context["title_placeholders"] = {"name": instance}
+        await self.async_set_unique_id(discovery_info.name)
+        self._abort_if_unique_id_configured()
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
+        self.context["title_placeholders"] = {"name": discovery_info.name}
         return await self.async_step_user()
-
-    async def _async_login(self, errors: dict[str, str]) -> bool:
-        """Authenticate and load the account's devices. True on success."""
-        try:
-            auth = await self.hass.async_add_executor_job(
-                cognito_login, self._username, self._password
-            )
-            self._devices = await self.hass.async_add_executor_job(
-                fetch_devices, auth["IdToken"]
-            )
-        except SnooAuthError as err:
-            LOGGER.debug("SNOO cloud auth failed: %s", err)
-            errors["base"] = "invalid_auth"
-            return False
-        return True
-
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Sign in to the account; the entry then owns all its SNOOs."""
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            self._username = user_input[CONF_USERNAME]
-            self._password = user_input[CONF_PASSWORD]
-            if await self._async_login(errors):
-                if not self._devices:
-                    errors["base"] = "no_devices"
-                else:
-                    await self.async_set_unique_id(self._username.lower())
-                    self._abort_if_unique_id_configured()
-                    return self.async_create_entry(
-                        title=self._username,
-                        data={
-                            CONF_USERNAME: self._username,
-                            CONF_PASSWORD: self._password,
-                        },
-                    )
-
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_USERNAME, default=self._username): str,
-                vol.Required(CONF_PASSWORD): str,
-            }
-        )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
-
-    # -- Reauth: re-collect the password after the stored one stops working --
 
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
-        """Start reauth after the stored credentials stop working."""
-        self._username = entry_data[CONF_USERNAME]
+        """Handle reauthentication."""
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask for the password again and update the entry."""
+        """Confirm reauthentication with a new password."""
         errors: dict[str, str] = {}
+        reauth_entry = self._get_reauth_entry()
+        username = reauth_entry.data[CONF_USERNAME]
         if user_input is not None:
-            self._password = user_input[CONF_PASSWORD]
-            if await self._async_login(errors):
+            user_uuid, errors = await self._async_validate_credentials(
+                username, user_input[CONF_PASSWORD]
+            )
+            if user_uuid is not None:
+                await self.async_set_unique_id(user_uuid)
+                self._abort_if_unique_id_mismatch()
                 return self.async_update_reload_and_abort(
-                    self._get_reauth_entry(),
-                    data_updates={CONF_PASSWORD: self._password},
+                    reauth_entry,
+                    data_updates={CONF_PASSWORD: user_input[CONF_PASSWORD]},
                 )
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
-            description_placeholders={CONF_USERNAME: self._username},
+            data_schema=STEP_REAUTH_DATA_SCHEMA,
+            description_placeholders={"username": username},
             errors=errors,
         )

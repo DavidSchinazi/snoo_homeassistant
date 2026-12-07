@@ -1,66 +1,71 @@
-"""Sensors for the local SNOO integration."""
+"""Support for Snoo Sensors."""
 
-from __future__ import annotations
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import override
 
-from typing import TYPE_CHECKING
+from python_snoo.containers import SnooData, SnooStates
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
-    SensorStateClass,
+    SensorEntityDescription,
 )
-from homeassistant.const import EntityCategory, SIGNAL_STRENGTH_DECIBELS_MILLIWATT
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.typing import StateType
 
-from .coordinator import SnooCoordinator
-from .entity import SnooLocalEntity
+from .coordinator import SnooConfigEntry
+from .entity import SnooDescriptionEntity
 
-if TYPE_CHECKING:
-    from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-    from .coordinator import SnooConfigEntry
+@dataclass(frozen=True, kw_only=True)
+class SnooSensorEntityDescription(SensorEntityDescription):
+    """Describes a Snoo sensor."""
+
+    value_fn: Callable[[SnooData], StateType]
+
+
+SENSOR_DESCRIPTIONS: list[SnooSensorEntityDescription] = [
+    SnooSensorEntityDescription(
+        key="state",
+        translation_key="state",
+        value_fn=lambda data: data.state_machine.state.name,
+        device_class=SensorDeviceClass.ENUM,
+        options=[e.name for e in SnooStates],
+    ),
+    SnooSensorEntityDescription(
+        key="time_left",
+        translation_key="time_left",
+        value_fn=lambda data: data.state_machine.time_left_timestamp,
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+]
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: "SnooConfigEntry",
-    async_add_entities: "AddConfigEntryEntitiesCallback",
+    entry: SnooConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the SNOO sensors for every device on the account."""
-    entities: list[SnooLocalEntity] = []
-    for coordinator in entry.runtime_data.coordinators.values():
-        entities.append(SnooStatusSensor(coordinator))
-        entities.append(SnooSignalSensor(coordinator))
-    async_add_entities(entities)
+    """Set up Snoo device."""
+    coordinators = entry.runtime_data
+    async_add_entities(
+        SnooSensor(coordinator, description)
+        for coordinator in coordinators.values()
+        for description in SENSOR_DESCRIPTIONS
+    )
 
 
-class SnooStatusSensor(SnooLocalEntity, SensorEntity):
-    """The device's current state-machine state (ONLINE, BASELINE, LEVEL1, …)."""
+class SnooSensor(SnooDescriptionEntity, SensorEntity):
+    """A sensor using Snoo coordinator."""
 
-    _attr_translation_key = "status"
-    _attr_icon = "mdi:state-machine"
-
-    def __init__(self, coordinator: SnooCoordinator) -> None:
-        super().__init__(coordinator, "status")
+    entity_description: SnooSensorEntityDescription
 
     @property
-    def native_value(self) -> str | None:
-        return self._state_machine.get("state")
-
-
-class SnooSignalSensor(SnooLocalEntity, SensorEntity):
-    """Wi-Fi signal strength reported by the device."""
-
-    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
-    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_entity_registry_enabled_default = False
-
-    def __init__(self, coordinator: SnooCoordinator) -> None:
-        super().__init__(coordinator, "rssi")
-
-    @property
-    def native_value(self) -> int | None:
-        rssi = (self.coordinator.data or {}).get("rx_signal", {}).get("rssi")
-        return rssi if isinstance(rssi, (int, float)) else None
+    @override
+    def native_value(self) -> StateType:
+        """Return the value reported by the sensor."""
+        return self.entity_description.value_fn(self.coordinator.data)

@@ -1,13 +1,17 @@
 {
   "domain": "snoo_local",
-  "name": "SNOO Smart Sleeper (local)",
+  "name": "Happiest Baby Snoo (local)",
+  "categories": ["health_wellbeing"],
   "codeowners": ["@DavidSchinazi"],
   "config_flow": true,
+  "connectivity": ["local", "cloud"],
   "dependencies": ["zeroconf"],
   "documentation": "https://github.com/DavidSchinazi/snoo_homeassistant/",
   "integration_type": "hub",
   "iot_class": "local_push",
+  "loggers": ["snoo"],
+  "quality_scale": "bronze",
   "requirements": ["python-snoo==0.8.3"],
-  "version": "0.1.0",
+  "version": "0.2.0",
   "zeroconf": ["_snoo._tcp.local."]
 }
