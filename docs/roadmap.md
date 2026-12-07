@@ -1,0 +1,84 @@
+# Roadmap & open questions
+
+What's left to do, and the decisions still open. See [philosophy](philosophy.md)
+for the rules any of this must respect.
+
+## Status (2026-12-07)
+
+The core-based rebuild is done, deployed to the Pi, and verified: the LAN
+channel connects to the debug SNOO and its entities match core's model. What
+remains is mostly verification, lifecycle edge cases, and the upstreaming path.
+
+## TODO
+
+### Verify the cloud fallback end-to-end
+Only the **local** channel has been exercised live. The cloud fallback
+(`python-snoo` over MQTT) is wired but never run against a real offline device.
+- Test by making the debug SNOO locally unreachable (block `:8443` / its mDNS,
+  or point discovery at a dead host) and confirm it falls back, logs the
+  WARNING, and still controls the device via the cloud.
+
+### Handle local-token expiry
+`localConnection.tokenExpiry` is a unix epoch — the local token is long-lived
+but finite. Today the token is re-fetched from the cloud only at setup (restart).
+- **Open:** what happens when the token expires on a long-running instance? The
+  LAN auth will start failing; we should re-fetch from the cloud (we already
+  hold the cloud client) and/or trigger reauth, rather than silently falling
+  back to cloud forever. Not yet designed.
+
+### Upstreaming path (the whole point)
+Goal: contribute local support to the official integration.
+- **python-snoo** ([Lash-L](https://github.com/Lash-L/python-snoo)) — the local
+  `/state` + `/command` client (currently vendored in `snoo_local.py`) likely
+  belongs here, behind the same interface the cloud client exposes, so core can
+  adopt it transparently.
+- **HA core `snoo`** — once python-snoo speaks local, the coordinator's
+  LAN-first / cloud-fallback logic is the actual PR. Keep divergence minimal so
+  that PR stays small.
+- **Open:** decide the split between the two PRs and the interface python-snoo
+  should expose for local control.
+
+### Full `hass`-boot tests
+`tests/test_coordinator.py` tests state parsing + the command adapter without
+booting HA; `tests/test_client.py` is stdlib-only. There's **no** full config-
+entry/entity test because `pytest-homeassistant-custom-component` has no release
+for HA 2026.12.0 yet.
+- Add proper setup/flow tests once that harness catches up.
+
+## Open questions / not yet decided
+
+### Cosmetic: the `_3` entity-id suffix
+The live entities are `…harrison_s_snoo_3_*` because the old hand-written
+entities held the base slugs (now deleted). Freeing the slugs doesn't auto-rename
+existing entities.
+- Decided for now: **leave them** — renaming or remove-and-re-add changes entity
+  IDs that the user's automations reference. Revisit only if asked.
+
+### Certificate pinning / trust-on-first-use
+Pinning is **disabled** — the cloud `certFp` drifts and the `X-Auth-Token`
+authenticates (see [reverse-engineering](reverse-engineering.md)).
+- **Open:** is optional pinning (e.g. TOFU on the first observed fingerprint)
+  worth adding for defence-in-depth, or does it just reintroduce the staleness
+  problem? Currently: not pinning, log both.
+
+### Channel visibility in logs
+Local success logs at **INFO**, cloud fallback at **WARNING**. On a box whose
+logger is at WARNING (the Pi), a healthy local connection is invisible.
+- **Open:** is "normal = INFO, degraded = WARNING" the right split, or should the
+  active channel always be visible? Document how to raise the `snoo_local` logger
+  to `info` either way.
+
+### Manifest `loggers`
+`manifest.json` has `"loggers": ["snoo"]` (inherited from core), but this code
+logs under `custom_components.snoo_local.*`.
+- **Open:** confirm whether that key should list our logger namespace.
+
+### Packaging / install
+Install is clone + symlink + `git pull` + restart (see the README). No HACS.
+- **Open:** add a `hacs.json` for one-click HACS install, or keep the symlink
+  workflow? (The symlink workflow is what makes the dependency-free local path
+  shine on a Dockerised HA.)
+
+### Quality scale
+`quality_scale.yaml` is core's (bronze). Upstreaming would need to satisfy the
+scale's rules for the local additions too.

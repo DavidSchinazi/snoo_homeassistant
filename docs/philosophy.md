@@ -1,0 +1,92 @@
+# Design philosophy
+
+The one rule that explains every structural choice: **diverge from Home
+Assistant core's `snoo` integration as little as possible**, so local support
+can eventually be contributed upstream as a small, reviewable PR.
+
+An earlier version of this integration hand-wrote its own entities. It worked,
+but its device info and entity names didn't match core's, which made it both
+confusing to run next to core and expensive to upstream. It was rebuilt
+(2026-12-07) directly on top of core's source.
+
+## What that means in practice
+
+### Entity platforms are verbatim core — do not touch them
+
+These files are copied **byte-for-byte** from
+`homeassistant/components/snoo/` and must stay that way:
+
+```
+entity.py  sensor.py  binary_sensor.py  switch.py  select.py  button.py  event.py
+icons.json  quality_scale.yaml
+```
+
+If a local feature seems to need an entity change, that's a signal to push the
+change upstream into core instead, or to absorb it in the transport layer below.
+
+### All local behaviour lives in the transport layer
+
+Only these files differ from core, and they hold 100% of the local logic:
+
+- `snoo_local.py` — vendored, **stdlib-only** client for the device's on-device
+  HTTPS API (cloud auth to mint the token + the local `/state`/`/command`).
+- `discovery.py` — resolve the device's LAN address from its mDNS name.
+- `coordinator.py` — core's `SnooCoordinator`, extended to stream the LAN
+  `/state` and to swap in a local command object.
+- `__init__.py` — core's setup, plus a best-effort fetch of each device's
+  `localConnection` token.
+- `config_flow.py` — core's flow, plus a `zeroconf` discovery step.
+
+### The command-adapter seam (why entities never change)
+
+Core's entities issue every command as
+`self.coordinator.snoo.<method>(device, …)`. The coordinator exploits this:
+
+- **Cloud device** → `coordinator.snoo` is the real `python_snoo.snoo.Snoo`.
+- **Local device** → `coordinator.snoo` is a `SnooLocalCommands` adapter with the
+  *same method signatures*, running the vendored LAN client in the executor.
+
+Both are interchangeable, so the entity files don't know or care which channel
+is in use. Likewise, the coordinator's data is always a
+`python_snoo.containers.SnooData` — the LAN `/state` payload parses straight into
+it — so the entities read one shape either way.
+
+### Local first, cloud fallback
+
+Each device is driven over the LAN when reachable (mDNS → on-device `/state`
+SSE + `/command`), and falls back to the Happiest Baby cloud via `python-snoo`
+when it isn't — matching core's behaviour so the integration keeps working while
+a device is offline locally. The channel in use is logged per device (local =
+INFO, cloud fallback = WARNING). See [cert note](reverse-engineering.md) for why
+the cert is not pinned.
+
+This adds a real dependency — `python-snoo==0.8.3` in the manifest — so the
+"no pip install" property now holds only for the *local* path.
+
+### Coexist, don't shadow: domain is `snoo_local`
+
+The domain is **`snoo_local`**, not `snoo`. A custom component named `snoo` would
+shadow core's built-in integration for the whole instance and seize its config
+entries. `snoo_local` runs **alongside** core untouched. Like core, it is
+account-scoped (one config entry per Happiest Baby account), so pointing it at a
+**test account** guarantees it can't see or control a production SNOO on a
+different account.
+
+### Translations are inlined
+
+`translations/en.json` must contain **inlined English**, because custom
+components don't resolve `[%key:…%]` references at runtime (core resolves them at
+build time, which custom components have no equivalent of). `strings.json` keeps
+the `[%key:…%]` references, as the upstream source would.
+
+### Don't name the other integration in shipped text
+
+Per the maintainer's preference, UI strings and source comments don't refer to
+"the built-in/official SNOO integration." (Docs like this one, which exist to
+explain the upstreaming goal, do.)
+
+## The litmus test for any change
+
+Before editing, ask: *would this change survive as part of a PR to core's `snoo`
+integration?* If the answer is "no, it's custom-component plumbing," it belongs
+in the transport layer. If "yes," write it the way core would accept it.

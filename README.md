@@ -33,6 +33,14 @@ use.
 > [`python-snoo`](https://github.com/Lash-L/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
 
+## Documentation
+
+- [`docs/philosophy.md`](docs/philosophy.md) — why the integration is built the
+  way it is (minimal divergence from core; the goal of a small upstream PR).
+- [`docs/reverse-engineering.md`](docs/reverse-engineering.md) — how the local
+  API was worked out, and what each cloud/device endpoint returns.
+- [`docs/roadmap.md`](docs/roadmap.md) — remaining work and open questions.
+
 ## How it works
 
 | Layer | When | What |

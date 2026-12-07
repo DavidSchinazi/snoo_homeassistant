@@ -1,0 +1,228 @@
+# Reverse engineering the SNOO
+
+How the local control in this integration was worked out, what each cloud and
+device endpoint returns, and where the raw artifacts live. This is reference for
+future work — the integration itself needs none of it at runtime; everything
+learned here is already encoded in
+[`custom_components/snoo_local/snoo_local.py`](../custom_components/snoo_local/snoo_local.py)
+and [`tools/snoo_cli.py`](../tools/snoo_cli.py).
+
+> **Secrets:** all tokens, fingerprints and emails below are redacted or fake.
+> The real captures live in `~/snoo/` (gitignored, `chmod 600` on the auth
+> cache) and must never be committed. Delete `~/snoo/` when done.
+
+## The question
+
+The SNOO app sends every command through Happiest Baby's cloud. We wanted to
+drive the bassinet **locally** over the LAN. Two things had to be found: (1) is
+there a local API, and (2) what authenticates to it.
+
+## Tools we used
+
+- **mitmproxy** against the SNOO phone app to capture its cloud + local traffic
+  (`~/snoo/0.pcap`…`5.pcap`). This revealed the device talks HTTPS on
+  `:8443` on the LAN, the mDNS service, and the cloud endpoints below.
+- **Stdlib probe scripts** (no deps, so they run anywhere incl. the Pi). These
+  are the working record of what was tried, in `~/snoo/`:
+  - `snoo_local_token_test.py` — first hypothesis: does the Cognito token work
+    on the local API? (It does **not** — see below.)
+  - `snoo_probe.py` — the breakthrough: fetch all cloud responses, walk every
+    string value, and try each as the local API's `X-Auth-Token` to discover
+    which field is the local key.
+  - `snoo_monitor.py` / `snoo_control.py` — read the local `/state` SSE stream
+    and send local commands, once the token was known.
+- **python-snoo** ([Lash-L/python-snoo](https://github.com/Lash-L/python-snoo))
+  as a reference for the cloud/MQTT side.
+
+## Layer 1 — Cloud (contacted only to mint the local token)
+
+### Authentication: Amazon Cognito
+
+The app's public Cognito client id is `6kqofhc8hm394ielqdkvli0oea`, pool region
+`us-east-1`.
+
+```
+POST https://cognito-idp.us-east-1.amazonaws.com/
+  x-amz-target: AWSCognitoIdentityProviderService.InitiateAuth
+  content-type: application/x-amz-json-1.1
+
+  {"AuthFlow":"USER_PASSWORD_AUTH","ClientId":"6kqofhc8hm394ielqdkvli0oea",
+   "AuthParameters":{"USERNAME":"you@example.com","PASSWORD":"…"}}
+```
+
+Response (`AuthenticationResult`):
+
+```json
+{"AuthenticationResult":{
+  "IdToken":"<JWT>", "AccessToken":"<JWT>", "RefreshToken":"<opaque>",
+  "ExpiresIn":3600, "TokenType":"Bearer"}}
+```
+
+- Store the **RefreshToken** (a secret), never the password. Later runs swap it
+  for a fresh `IdToken` with `AuthFlow: REFRESH_TOKEN_AUTH` /
+  `AuthParameters: {"REFRESH_TOKEN": "<opaque>"}` (a refresh response does not
+  echo the refresh token back — keep the old one).
+- An account with MFA returns a `ChallengeName`; this simple flow can't complete
+  that.
+- The **`IdToken`** is the Bearer for the Happiest Baby API below. (`python-snoo`
+  calls it `tokens.aws_id`; the integration reuses it, no second login.)
+
+### Device list: where the local token comes from
+
+```
+GET https://api-us-east-1-prod.happiestbaby.com/hds/me/v11/devices
+  authorization: Bearer <IdToken>
+```
+
+Response (one device, redacted):
+
+```json
+{"snoo":[{
+  "serialNumber":"3286204726327812",
+  "deviceType":1,
+  "firmwareVersion":"v1.15.08",
+  "babyIds":["<uuid>"],
+  "name":"Harrison's SNOO",
+  "presence":{"online":true,"since":"…"},
+  "presenceIoT":{"online":true,"since":"…"},
+  "awsIoT":{"thingName":"…","clientEndpoint":"…","awsRegion":"us-east-1","clientReady":true},
+  "localConnection":{
+     "token":"<LOCAL_TOKEN — the local API key>",
+     "tokenExpiry":1799999999,
+     "certFp":"<base64 sha256 of the device cert the cloud recorded>"
+  },
+  "lastSSID":{"name":"…","updatedAt":"…"},
+  "provisionedAt":"…",
+  "timezone":"…"
+}]}
+```
+
+Key facts learned:
+
+- **`localConnection.token`** is the local API key. It is a *different* token
+  from the Cognito `IdToken`/`AccessToken` — those return `Invalid token format`
+  on the local API. `snoo_probe.py` found this by brute-trying every string in
+  every cloud response against local `/state`; only `localConnection.token`
+  returned device state.
+- **There is no `id` field.** The device's LAN name is derived from the first 4
+  digits of `serialNumber` (see Layer 2).
+- `localConnection.tokenExpiry` is a unix epoch — the local token is long-lived
+  but not forever (see [roadmap](roadmap.md)).
+- `localConnection.certFp` is the cloud's record of the device cert fingerprint,
+  and it is **unreliable** (see cert note below).
+
+Other cloud endpoints seen (not needed by the integration):
+`POST /us/me/v10/pubnub/authorize` (PubNub auth for the app's realtime), and
+`GET /us/me/v10/babies` (baby profiles).
+
+## Layer 2 — Local device API (every read/command)
+
+### Discovery (mDNS)
+
+- Service type `_snoo._tcp.local.`
+- Instance name `Snoo_<first-4-of-serial>` — e.g. serial `3286…` →
+  **`Snoo_3286`**, with a matching `id=3286` TXT record.
+- TLS server name (SNI) / cert CN: **`Snoo_3286.local`**.
+- Port **8443**, HTTPS.
+
+The integration resolves the instance name to an IP at runtime, so no static IP
+is stored and a DHCP change self-heals.
+
+### TLS / the certificate finding
+
+The device serves a self-signed (HBI-CA) cert. We do **not** verify a CA and do
+**not** pin the fingerprint:
+
+- Observed: after the debug SNOO was re-provisioned onto the network, the device
+  served a **stable** fingerprint (`6EJA2K7pAO1a…`) while the cloud's freshly
+  fetched `certFp` still said `/QL9DK2zd112…`. Hard-pinning against the cloud
+  value rejected the real device and setup failed.
+- Conclusion: the `X-Auth-Token` — not the cert — authenticates the session. The
+  client logs both fingerprints once per connection for debugging but never
+  rejects on mismatch. (The SSL context is a bare
+  `SSLContext(PROTOCOL_TLS_CLIENT)` + `CERT_NONE`, deliberately not
+  `ssl.create_default_context()`, which does a blocking `load_default_certs`
+  that Home Assistant forbids on the event loop.)
+
+### `GET /state` — Server-Sent-Events stream
+
+```
+GET /state HTTP/1.1
+Host: Snoo_3286.local
+X-Auth-Token: <LOCAL_TOKEN>
+Accept: text/event-stream
+Connection: keep-alive
+```
+
+Emits `data: {json}` events. A real snapshot (telemetry, not secret):
+
+```json
+{"event":"status_requested","event_time_ms":1796627872370,"iot_capable":true,
+ "left_safety_clip":1,"right_safety_clip":1,"rx_signal":{"rssi":-47,"strength":95},
+ "state_machine":{"audio":"on","down_transition":"NONE","hold":"off",
+   "is_active_session":"false","prev_state":"BASELINE","session_id":"0",
+   "since_session_start_ms":-1,"state":"ONLINE","sticky_white_noise":"off",
+   "time_left":-1,"up_transition":"NONE","weaning":"off"},
+ "sw_version":"v1.15.08","system_state":"normal"}
+```
+
+Quirks worth remembering:
+
+- `state_machine.is_active_session` arrives as the **string** `"false"`, not a
+  bool. (`python_snoo.containers.SnooData.from_dict` coerces it to bool `True`;
+  harmless because no entity reads that field.)
+- `state` values: `ONLINE` (= stopped/idle), `BASELINE`, `LEVEL1`…`LEVEL4`,
+  `PRETIMEOUT`, `TIMEOUT`, `WEANING_BASELINE`, …
+- The payload parses cleanly into `SnooData` — this is why the LAN channel can
+  feed core's unmodified entities (see [philosophy](philosophy.md)).
+
+### `POST /command` — local command allowlist
+
+```
+POST /command HTTP/1.1
+Host: Snoo_3286.local
+X-Auth-Token: <LOCAL_TOKEN>
+Content-Type: application/json
+
+{"command":"go_to_state","state":"LEVEL2","hold":"off"}
+```
+
+Commands confirmed to work locally:
+
+| Intent | Body |
+|--------|------|
+| Start a session | `{"command":"start_snoo"}` |
+| Stop / idle | `{"command":"go_to_state","state":"ONLINE"}` |
+| Set level | `{"command":"go_to_state","state":"LEVEL1".."LEVEL4"\|"BASELINE"}` |
+| Weaning baseline | `{"command":"go_to_state","state":"WEANING_BASELINE"}` |
+| Level lock (hold) | add `"hold":"on"\|"off"` to `go_to_state` |
+| Sticky white noise | `{"command":"set_sticky_white_noise","sticky_white_noise":"on"\|"off"}` |
+
+Non-2xx responses carry a short text body (e.g. `Invalid token format`).
+
+## Try it yourself
+
+From a dev machine (the committed, maintained version of the probe scripts):
+
+```bash
+python3 tools/snoo_cli.py login     # one-time Cognito login; caches a refresh token (not the password)
+python3 tools/snoo_cli.py state
+python3 tools/snoo_cli.py monitor
+python3 tools/snoo_cli.py level 2
+python3 tools/snoo_cli.py stop
+```
+
+`SNOO_IP=` / `SNOO_SNI=` override discovery. Cached credentials live in
+`~/.snoo_ha/` (outside the repo, `0600`).
+
+## Artifact inventory (`~/snoo/`, gitignored)
+
+| File | What |
+|------|------|
+| `0.pcap`…`5.pcap` | mitmproxy captures of the app's cloud + local traffic |
+| `.snoo_auth.json` | cached `{email, refresh_token}` — **secret** |
+| `devices.json`, `babies.json`, `pubnub_authorize.json` | saved cloud responses |
+| `local_token_probe.json` | results of trying each cloud string as the local token |
+| `snoo_probe.py` | cloud fetch + local-token brute-finder |
+| `snoo_local_token_test.py` | first (failed) attempt using the Cognito token locally |
+| `snoo_monitor.py`, `snoo_control.py`, `snoo_diag.py`, `snoo_local.py` | local stream/command scratch tools |
