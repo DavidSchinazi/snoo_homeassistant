@@ -2,8 +2,8 @@
 """Developer CLI for the vendored SNOO local client — test from the Mac.
 
 Exercises exactly the code the Home Assistant integration uses
-(``custom_components/snoo/snoo_local.py``), so anything that works here will
-work in HA. It is a dev tool only and is not loaded by Home Assistant.
+(``custom_components/snoo_local/snoo_local.py``), so anything that works here
+will work in HA. It is a dev tool only and is not loaded by Home Assistant.
 
 First run ``login`` once: it authenticates to the Happiest Baby cloud, caches
 your Cognito *refresh token* (never the password) and the discovered device's
@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 # Make the vendored client importable without installing anything.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_components" / "snoo"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_components" / "snoo_local"))
 
 import snoo_local  # noqa: E402
 

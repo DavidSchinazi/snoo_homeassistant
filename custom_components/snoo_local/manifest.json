@@ -1,5 +1,5 @@
 {
-  "domain": "snoo",
+  "domain": "snoo_local",
   "name": "SNOO Smart Sleeper (local)",
   "codeowners": ["@DavidSchinazi"],
   "config_flow": false,

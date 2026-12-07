@@ -2,7 +2,7 @@
 
 This module is vendored into the integration on purpose: it uses only the
 Python standard library (``ssl``, ``socket``, ``urllib``), so the custom
-component can be dropped into ``custom_components/snoo`` and loaded with no
+component can be dropped into ``custom_components/snoo_local`` and loaded with no
 ``pip install`` step — which is what makes the symlink + ``git pull`` + restart
 workflow on a Dockerised Home Assistant work.
 

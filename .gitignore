@@ -20,3 +20,12 @@ snoo_token*
 .DS_Store
 .idea/
 .vscode/
+
+# Earlier reverse-engineering artifacts copied in from the dev workspace
+# (kept on disk, not part of the integration — move or delete at will)
+/snoo_probe.py
+/snoo_find_local_token.py
+/snoo_local_token_test.py
+/snoo_chips_annotated.jpg
+/snoo_chips_closeup_annotated.jpg
+/snoo_pads_annotated.jpg

@@ -10,7 +10,7 @@ token. After that, state streaming and every command (start/stop, soothing
 level, sticky white noise, …) go straight to the device on port 8443.
 
 > Status: **foundation.** The vendored local client
-> ([`custom_components/snoo/snoo_local.py`](custom_components/snoo/snoo_local.py))
+> ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
 > is complete and proven against a real SNOO. The Home Assistant wiring
 > (config flow, update coordinator, entity platforms) is being built on top of
 > it. Goal: eventually upstream local support to
@@ -43,6 +43,15 @@ python3 tools/snoo_cli.py stop
 The device IP defaults to `192.168.2.10`; override with `SNOO_IP=…`. Cached
 credentials live in `~/.snoo_ha/` (outside the repo, `0600`), never in git.
 
+## Coexistence with the built-in SNOO integration
+
+This integration's domain is **`snoo_local`**, not `snoo`, on purpose. A custom
+component named `snoo` would *shadow* Home Assistant's built-in SNOO integration
+for the entire instance and take over its config entries. Using `snoo_local`
+means it runs **alongside** the core `snoo` integration without touching it, and
+it only ever controls the specific device(s) you add to it — so a production
+SNOO managed by the core integration is never affected while you develop.
+
 ## Install on Home Assistant (Raspberry Pi, Docker)
 
 This mirrors the clone-and-symlink layout used for `hatch_rest_homeassistant`,
@@ -53,7 +62,7 @@ so updates are just `git pull` + restart.
 
    ```bash
    git clone git@github.com:DavidSchinazi/snoo_homeassistant.git
-   ln -s ../snoo_homeassistant/custom_components/snoo custom_components/snoo
+   ln -s ../snoo_homeassistant/custom_components/snoo_local custom_components/snoo_local
    ```
 
 2. Restart Home Assistant.
@@ -66,13 +75,13 @@ cd <data-volume-root>/snoo_homeassistant && git pull
 ```
 
 Because everything the integration imports lives under
-`custom_components/snoo/` (the client is vendored), the symlink is all Home
-Assistant needs — there are no extra packages to install in the container.
+`custom_components/snoo_local/` (the client is vendored), the symlink is all
+Home Assistant needs — there are no extra packages to install in the container.
 
 ## Repository layout
 
 ```
-custom_components/snoo/
+custom_components/snoo_local/
   __init__.py       integration entry point
   const.py          domain + config keys
   manifest.json     HA integration metadata

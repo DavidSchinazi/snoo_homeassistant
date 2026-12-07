@@ -1,6 +1,9 @@
 """Constants for the local SNOO integration."""
 
-DOMAIN = "snoo"
+# Deliberately NOT "snoo": a custom component named "snoo" would shadow the
+# built-in SNOO integration for the whole HA instance and hijack its config
+# entries. "snoo_local" coexists alongside the core integration instead.
+DOMAIN = "snoo_local"
 
 # Config-entry / config-flow keys.
 CONF_EMAIL = "email"
