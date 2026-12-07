@@ -61,7 +61,7 @@ so updates are just `git pull` + restart.
    (the directory that contains HA's `custom_components/`):
 
    ```bash
-   git clone git@github.com:DavidSchinazi/snoo_homeassistant.git
+   git clone https://github.com/DavidSchinazi/snoo_homeassistant.git
    ln -s ../snoo_homeassistant/custom_components/snoo_local custom_components/snoo_local
    ```
 
