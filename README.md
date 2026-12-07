@@ -17,15 +17,18 @@ use.
 
 > Status: **early, under active development.** The vendored local client
 > ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
-> is proven against a real SNOO. The Home Assistant layer — an account-based
-> config flow (one entry per Happiest Baby account; a SNOO found on the LAN via
-> mDNS opens that same account login), per-device push coordinators that use the
-> LAN when a device is reachable and fall back to the cloud when it isn't, and
-> entity platforms — is implemented, imports cleanly against Home Assistant
-> 2026.12.0, and passes a unit suite (client SSE/command parsing, cloud-response
-> parsing, cloud-state normalization, and entity logic). Setup needs no IP
-> address: the device is found and re-resolved over mDNS. The local path has
-> been loaded in a running Home Assistant; the **cloud fallback is new and not
+> is proven against a real SNOO. The Home Assistant layer is built directly on
+> Home Assistant core's `snoo` integration: the entity platforms are taken
+> verbatim and the local features are layered on in the coordinator and setup,
+> so a future upstream contribution stays small. It is an account-based config
+> flow (one entry per Happiest Baby account; a SNOO found on the LAN via mDNS
+> opens that same account login) with per-device push coordinators that use the
+> LAN when a device is reachable and fall back to the cloud when it isn't. It
+> imports cleanly against Home Assistant 2026.12.0 and passes a unit suite
+> (client SSE/command parsing, cloud-response parsing, on-device `/state`
+> parsing into the shared data type, and the local command adapter). Setup needs
+> no IP address: the device is found and re-resolved over mDNS. The local path
+> runs in a live Home Assistant against a real SNOO; the **cloud fallback is not
 > yet exercised end-to-end**. Goal: eventually upstream local support to
 > [`python-snoo`](https://github.com/Lash-L/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
@@ -34,7 +37,7 @@ use.
 
 | Layer | When | What |
 |-------|------|------|
-| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate (same as the built-in integration) and read the account's devices to grab each SNOO's `localConnection` token + certificate fingerprint. |
+| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + certificate fingerprint. |
 | **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert's fingerprint is logged alongside the cloud's recorded fingerprint for debugging but is not pinned — the cloud record can go stale (e.g. after the SNOO is re-provisioned), and the local token is what authenticates the session. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 | **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
@@ -110,9 +113,12 @@ so it runs anywhere (including on the Pi's Python):
 python3 -m pytest tests/test_client.py
 ```
 
-`tests/test_entities.py` imports the HA entity base classes, so it needs Home
-Assistant installed (ideally the version your Pi runs). The full suite has been
-run against **Home Assistant 2026.12.0** on Python 3.14. While the
+`tests/test_coordinator.py` imports Home Assistant and `python-snoo`, so it
+needs Home Assistant installed (ideally the version your Pi runs); it checks
+that the device's `/state` payload parses into the shared `SnooData` the entity
+platforms read, and that the local command adapter maps each command correctly.
+The full suite has been run against **Home Assistant 2026.12.0** on Python 3.14.
+While the
 `pytest-homeassistant-custom-component` harness hasn't caught up to that HA
 version, disable its (incompatible) plugin autoload when running everything:
 
@@ -126,27 +132,31 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
 custom_components/snoo_local/
   __init__.py       setup/unload of a config entry; LAN-or-cloud per device
   config_flow.py    account sign-in (stores username/password) + reauth + zeroconf
-  coordinator.py    base + local push coordinator (background SSE reader thread)
-  cloud.py          cloud fallback coordinator (python-snoo, MQTT push)
+  coordinator.py    push coordinator: LAN SSE reader thread or cloud, + local command adapter
   discovery.py      resolve a device's LAN address from its mDNS name
-  entity.py         shared base entity (device info, state access)
-  sensor.py         status + Wi-Fi signal
-  switch.py         session on/off, sticky white noise
-  select.py         soothing level
-  const.py          domain + config keys + level maps
-  manifest.json     HA integration metadata
   snoo_local.py     vendored, dependency-free local SNOO client (cloud auth + local API)
+  const.py          domain
+  manifest.json     HA integration metadata
   strings.json, translations/en.json   UI text
+  icons.json, quality_scale.yaml        taken verbatim from core
+  entity.py, sensor.py, binary_sensor.py, switch.py, select.py, button.py, event.py
+                    entity platforms — taken verbatim from Home Assistant core's snoo integration
 tools/
   snoo_cli.py       developer CLI for testing the client from a dev machine
 ```
 
 ## Entities
 
+These are Home Assistant core's `snoo` entities, unchanged — driven over the LAN
+or the cloud transparently:
+
 | Entity | Platform | What it does |
 |--------|----------|--------------|
-| Session | switch | Start / stop a soothing session |
-| White noise | switch | Sticky white noise on/off |
-| Soothing level | select | Baseline / Level 1–4 (also starts motion) |
-| Status | sensor | Current state-machine state |
-| Signal strength | sensor | Wi-Fi RSSI (diagnostic, disabled by default) |
+| State | sensor | Current state-machine state (baseline, level 1–4, stopped, …) |
+| Time left | sensor | When the current session's timer expires (diagnostic) |
+| Intensity | select | Baseline / Level 1–4 |
+| Level lock | switch | Hold the current soothing level |
+| Sleepytime sounds | switch | Sticky white noise on/off |
+| Start | button | Start a soothing session |
+| Left / Right safety clip | binary_sensor | Whether each swaddle clip is fastened (diagnostic) |
+| Snoo event | event | Device events (cry, activity press, timer, …) |
