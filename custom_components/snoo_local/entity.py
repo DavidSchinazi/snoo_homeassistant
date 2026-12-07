@@ -10,7 +10,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .snoo_local import SnooLocalError
 
-from .const import CONF_SERIAL, DOMAIN, MANUFACTURER, MODEL
+from .const import DOMAIN, MANUFACTURER, MODEL
 from .coordinator import SnooLocalCoordinator
 
 
@@ -28,11 +28,11 @@ class SnooLocalEntity(CoordinatorEntity[SnooLocalCoordinator]):
 
     def __init__(self, coordinator: SnooLocalCoordinator, key: str) -> None:
         super().__init__(coordinator)
-        serial = coordinator.config_entry.data[CONF_SERIAL]
+        serial = coordinator.device_unique_id
         self._attr_unique_id = f"{serial}_{key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, serial)},
-            name=coordinator.config_entry.title,
+            name=coordinator.device.name,
             manufacturer=MANUFACTURER,
             model=MODEL,
             serial_number=serial,

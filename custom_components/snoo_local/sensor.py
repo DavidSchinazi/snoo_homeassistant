@@ -18,7 +18,7 @@ from .entity import SnooLocalEntity
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-    from . import SnooLocalConfigEntry
+    from .coordinator import SnooLocalConfigEntry
 
 
 async def async_setup_entry(
@@ -26,11 +26,12 @@ async def async_setup_entry(
     entry: "SnooLocalConfigEntry",
     async_add_entities: "AddConfigEntryEntitiesCallback",
 ) -> None:
-    """Set up the SNOO sensors."""
-    coordinator = entry.runtime_data
-    async_add_entities(
-        [SnooStatusSensor(coordinator), SnooSignalSensor(coordinator)]
-    )
+    """Set up the SNOO sensors for every device on the account."""
+    entities: list[SnooLocalEntity] = []
+    for coordinator in entry.runtime_data.values():
+        entities.append(SnooStatusSensor(coordinator))
+        entities.append(SnooSignalSensor(coordinator))
+    async_add_entities(entities)
 
 
 class SnooStatusSensor(SnooLocalEntity, SensorEntity):

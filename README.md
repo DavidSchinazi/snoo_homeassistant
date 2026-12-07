@@ -5,14 +5,18 @@ Sleeper](https://www.happiestbaby.com/products/snoo-smart-bassinet) **locally**,
 over your LAN, via the bassinet's undocumented on-device HTTPS API — instead of
 round-tripping every command through Happiest Baby's cloud.
 
-The cloud is contacted exactly **once**, at setup, to mint a long-lived local
-token. After that, state streaming and every command (start/stop, soothing
-level, sticky white noise, …) go straight to the device on port 8443.
+The cloud is contacted only at startup — to authenticate (the same sign-in the
+built-in SNOO integration does) and read each device's local token. After that,
+state streaming and every command (start/stop, soothing level, sticky white
+noise, …) go straight to the device on port 8443; no address or cloud token is
+stored between restarts.
 
 > Status: **first cut of the HA integration.** The vendored local client
 > ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
-> is complete and proven against a real SNOO. The Home Assistant layer — config
-> flow (with zeroconf discovery), a push update coordinator, and entity
+> is complete and proven against a real SNOO. The Home Assistant layer — an
+> account-based config flow (one entry per Happiest Baby account, mirroring the
+> built-in integration's hub model; a SNOO found on the LAN via mDNS opens that
+> same account login), a push update coordinator, and entity
 > platforms — is implemented, imports cleanly against Home Assistant 2026.12.0,
 > and passes a unit suite (client SSE/command parsing, cloud-response parsing,
 > and entity logic). Setup needs no IP address: the device is found and
@@ -26,7 +30,7 @@ level, sticky white noise, …) go straight to the device on port 8443.
 
 | Layer | When | What |
 |-------|------|------|
-| **Cloud** (Amazon Cognito + Happiest Baby API) | Once, at setup | Log in, read the account's devices, grab each SNOO's `localConnection` token + certificate fingerprint. |
+| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate (same as the built-in integration) and read the account's devices to grab each SNOO's `localConnection` token + certificate fingerprint. |
 | **Local** (device HTTPS on `:8443`) | Every read/command | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert is pinned by fingerprint. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 
 The local client is **dependency-free** (Python standard library only), so the
@@ -55,9 +59,12 @@ git.
 This integration's domain is **`snoo_local`**, not `snoo`, on purpose. A custom
 component named `snoo` would *shadow* Home Assistant's built-in SNOO integration
 for the entire instance and take over its config entries. Using `snoo_local`
-means it runs **alongside** the core `snoo` integration without touching it, and
-it only ever controls the specific device(s) you add to it — so a production
-SNOO managed by the core integration is never affected while you develop.
+means it runs **alongside** the core `snoo` integration without touching it.
+
+Like the built-in integration, this one is account-scoped: an entry owns exactly
+the SNOOs on the Happiest Baby account you sign in with. Keeping a production
+SNOO on a **different account** therefore guarantees this integration can't see
+or control it while you develop against a test unit.
 
 ## Install on Home Assistant (Raspberry Pi, Docker)
 
@@ -109,9 +116,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
 ```
 custom_components/snoo_local/
   __init__.py       setup/unload of a config entry
-  config_flow.py    cloud login -> device pick -> store local token (+ zeroconf)
-  coordinator.py    push update coordinator (background SSE reader thread)
-  discovery.py      resolve the device's LAN address from its mDNS name
+  config_flow.py    account sign-in (stores username/password) + reauth + zeroconf
+  coordinator.py    per-device push coordinator (background SSE reader thread)
+  discovery.py      resolve a device's LAN address from its mDNS name
   entity.py         shared base entity (device info, command helper)
   sensor.py         status + Wi-Fi signal
   switch.py         session on/off, sticky white noise

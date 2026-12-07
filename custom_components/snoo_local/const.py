@@ -18,18 +18,12 @@ PLATFORMS: list[Platform] = [Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
 MANUFACTURER = "Happiest Baby"
 MODEL = "SNOO Smart Sleeper"
 
-# Config-entry / config-flow keys.
-CONF_EMAIL = "email"
-CONF_PASSWORD = "password"
-CONF_REFRESH_TOKEN = "refresh_token"
-CONF_TOKEN = "token"
-CONF_TOKEN_EXPIRY = "token_expiry"
-CONF_CERT_FP = "cert_fp"
-CONF_SERIAL = "serial"
-# The device's stable mDNS instance name (e.g. "Snoo_3286"); its LAN IP is
-# resolved from this at runtime, so no address is stored.
-CONF_INSTANCE = "instance"
-CONF_SNI = "sni"
+# Credentials deliberately mirror the core `snoo` integration exactly:
+# CONF_USERNAME + CONF_PASSWORD (from homeassistant.const) are the only entry
+# data, stored and re-authenticated at every startup, so this stays a minimal
+# delta over core for a future upstream PR. Each device's local token, cert
+# fingerprint and mDNS name are fetched fresh from the cloud at setup, never
+# persisted.
 
 # Soothing level: map between the device's state-machine state names, the
 # select entity's option strings, and the argument SnooLocalDevice.set_level

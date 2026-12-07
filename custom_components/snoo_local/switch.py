@@ -14,7 +14,7 @@ from .entity import SnooLocalEntity, as_bool
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-    from . import SnooLocalConfigEntry
+    from .coordinator import SnooLocalConfigEntry
 
 
 async def async_setup_entry(
@@ -22,11 +22,12 @@ async def async_setup_entry(
     entry: "SnooLocalConfigEntry",
     async_add_entities: "AddConfigEntryEntitiesCallback",
 ) -> None:
-    """Set up the SNOO switches."""
-    coordinator = entry.runtime_data
-    async_add_entities(
-        [SnooSessionSwitch(coordinator), SnooWhiteNoiseSwitch(coordinator)]
-    )
+    """Set up the SNOO switches for every device on the account."""
+    entities: list[SnooLocalEntity] = []
+    for coordinator in entry.runtime_data.values():
+        entities.append(SnooSessionSwitch(coordinator))
+        entities.append(SnooWhiteNoiseSwitch(coordinator))
+    async_add_entities(entities)
 
 
 class SnooSessionSwitch(SnooLocalEntity, SwitchEntity):
@@ -43,10 +44,10 @@ class SnooSessionSwitch(SnooLocalEntity, SwitchEntity):
         return as_bool(self._state_machine.get("is_active_session"))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.async_send(self.coordinator.device.start)
+        await self.async_send(self.coordinator.client.start)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.async_send(self.coordinator.device.stop)
+        await self.async_send(self.coordinator.client.stop)
 
 
 class SnooWhiteNoiseSwitch(SnooLocalEntity, SwitchEntity):
@@ -64,7 +65,7 @@ class SnooWhiteNoiseSwitch(SnooLocalEntity, SwitchEntity):
         return as_bool(self._state_machine.get("sticky_white_noise"))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.async_send(self.coordinator.device.set_white_noise, True)
+        await self.async_send(self.coordinator.client.set_white_noise, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.async_send(self.coordinator.device.set_white_noise, False)
+        await self.async_send(self.coordinator.client.set_white_noise, False)
