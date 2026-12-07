@@ -18,7 +18,6 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from .const import DOMAIN, LOGGER
@@ -46,18 +45,8 @@ class SnooLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         instance = discovery_info.name.split(".", 1)[0]  # e.g. "Snoo_3286"
         mdns_id = instance.rsplit("_", 1)[-1] if "_" in instance else instance
-
-        # If a hub already manages a SNOO whose serial starts with this id, it's
-        # already set up — don't surface a discovery card for it.
-        registry = dr.async_get(self.hass)
-        for device in registry.devices.values():
-            if any(
-                domain == DOMAIN and identifier[:4] == mdns_id
-                for domain, identifier in device.identifiers
-            ):
-                return self.async_abort(reason="already_configured")
-
-        # Dedupe repeated announcements of the same device into one flow.
+        # Dedupe repeated announcements of the same device into one flow; an
+        # already-configured account is caught at the login step instead.
         await self.async_set_unique_id(mdns_id)
         self.context["title_placeholders"] = {"name": instance}
         return await self.async_step_user()
