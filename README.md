@@ -13,8 +13,10 @@ level, sticky white noise, …) go straight to the device on port 8443.
 > ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
 > is complete and proven against a real SNOO. The Home Assistant layer — config
 > flow (with zeroconf discovery), a push update coordinator, and entity
-> platforms — is implemented and passes syntax/JSON checks, but has **not yet
-> been loaded in a running Home Assistant**; that's the next step. Goal:
+> platforms — is implemented, imports cleanly against Home Assistant 2026.12.0,
+> and passes a unit suite (client SSE/command parsing + entity logic). It has
+> **not yet been loaded end-to-end in a running Home Assistant**; that's the
+> next step. Goal:
 > eventually upstream local support to
 > [`python-snoo`](https://github.com/sanghviharshit/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
@@ -79,6 +81,25 @@ cd <data-volume-root>/snoo_homeassistant && git pull
 Because everything the integration imports lives under
 `custom_components/snoo_local/` (the client is vendored), the symlink is all
 Home Assistant needs — there are no extra packages to install in the container.
+
+## Development & tests
+
+`tests/test_client.py` is **standard-library only** — no Home Assistant needed —
+so it runs anywhere (including on the Pi's Python):
+
+```bash
+python3 -m pytest tests/test_client.py
+```
+
+`tests/test_entities.py` imports the HA entity base classes, so it needs Home
+Assistant installed (ideally the version your Pi runs). The full suite has been
+run against **Home Assistant 2026.12.0** on Python 3.14. While the
+`pytest-homeassistant-custom-component` harness hasn't caught up to that HA
+version, disable its (incompatible) plugin autoload when running everything:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
+```
 
 ## Repository layout
 
