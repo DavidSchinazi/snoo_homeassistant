@@ -1,0 +1,57 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Connect to your SNOO",
+        "description": "Sign in to your Happiest Baby account once so Home Assistant can mint the device's local token. Your password is not stored — only a refresh token and the device's local token are saved. After setup, all control happens over your LAN.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "host": "SNOO IP address"
+        }
+      },
+      "device": {
+        "title": "Choose a SNOO",
+        "data": {
+          "device_id": "Device"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Could not sign in. Check your email and password.",
+      "cannot_connect": "Signed in, but could not reach the SNOO at that IP address on the local network.",
+      "no_devices": "No SNOO with local support was found on this account."
+    },
+    "abort": {
+      "already_configured": "This SNOO is already configured."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status"
+      }
+    },
+    "switch": {
+      "session": {
+        "name": "Session"
+      },
+      "white_noise": {
+        "name": "White noise"
+      }
+    },
+    "select": {
+      "level": {
+        "name": "Soothing level",
+        "state": {
+          "baseline": "Baseline",
+          "level1": "Level 1",
+          "level2": "Level 2",
+          "level3": "Level 3",
+          "level4": "Level 4"
+        }
+      }
+    }
+  }
+}

@@ -34,7 +34,7 @@ import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 # --- Happiest Baby cloud constants -----------------------------------------
 
@@ -287,13 +287,19 @@ class SnooLocalDevice:
         raise SnooLocalError("No state received from device")
 
     def stream_state(
-        self, read_timeout: float = 2.0, idle_limit: float | None = None
+        self,
+        read_timeout: float = 2.0,
+        idle_limit: float | None = None,
+        should_stop: "Callable[[], bool] | None" = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield decoded state dicts from the device's ``/state`` SSE stream.
 
-        Runs until the socket closes or (when ``idle_limit`` is set) that many
-        seconds pass with no complete event. The HA layer calls this in a
-        dedicated executor thread and pushes each yielded dict to the entities.
+        Runs until the socket closes, or (when ``idle_limit`` is set) that many
+        seconds pass with no complete event, or (when ``should_stop`` is given)
+        it returns True. ``should_stop`` is checked on every read and on every
+        idle tick, so a caller can stop the stream within ``read_timeout``
+        seconds even when no events are arriving — the HA layer uses this to
+        tear the background reader down cleanly on unload.
         """
         import time
 
@@ -313,6 +319,8 @@ class SnooLocalDevice:
         last = time.monotonic()
         try:
             while True:
+                if should_stop is not None and should_stop():
+                    break
                 try:
                     chunk = sock.recv(4096)
                     if not chunk:
@@ -320,6 +328,8 @@ class SnooLocalDevice:
                     buf += chunk
                     last = time.monotonic()
                 except socket.timeout:
+                    if should_stop is not None and should_stop():
+                        break
                     if idle_limit is not None and time.monotonic() - last > idle_limit:
                         break
                     continue

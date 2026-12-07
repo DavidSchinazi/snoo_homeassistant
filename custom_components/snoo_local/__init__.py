@@ -1,14 +1,49 @@
 """Local SNOO Smart Sleeper integration for Home Assistant.
 
-This component controls a SNOO entirely over the LAN via its on-device HTTPS
-API (see :mod:`.snoo_local`), contacting Happiest Baby's cloud only once to
+Controls a SNOO entirely over the LAN via its on-device HTTPS API (see
+:mod:`.snoo_local`), contacting Happiest Baby's cloud only once, at setup, to
 mint the long-lived local token.
-
-Foundation stage: the vendored :mod:`.snoo_local` client is complete and
-proven. The Home Assistant wiring (config flow, update coordinator, and the
-entity platforms) is built on top of it in subsequent steps.
 """
 
 from __future__ import annotations
 
-from .const import DOMAIN  # noqa: F401
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
+
+from .const import CONF_CERT_FP, CONF_HOST, CONF_SNI, CONF_TOKEN, PLATFORMS
+from .coordinator import SnooLocalCoordinator
+from .snoo_local import SnooLocalDevice, SnooLocalError
+
+type SnooLocalConfigEntry = ConfigEntry[SnooLocalCoordinator]
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: SnooLocalConfigEntry
+) -> bool:
+    """Set up a SNOO from a config entry."""
+    device = SnooLocalDevice(
+        host=entry.data[CONF_HOST],
+        token=entry.data[CONF_TOKEN],
+        sni=entry.data[CONF_SNI],
+        cert_fp=entry.data.get(CONF_CERT_FP, ""),
+    )
+    coordinator = SnooLocalCoordinator(hass, entry, device)
+    try:
+        await coordinator.async_setup()
+    except SnooLocalError as err:
+        raise ConfigEntryNotReady(f"Cannot reach SNOO at {entry.data[CONF_HOST]}: {err}") from err
+
+    entry.runtime_data = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(
+    hass: HomeAssistant, entry: SnooLocalConfigEntry
+) -> bool:
+    """Unload a config entry."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        await entry.runtime_data.async_shutdown()
+    return unload_ok

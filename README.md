@@ -9,11 +9,13 @@ The cloud is contacted exactly **once**, at setup, to mint a long-lived local
 token. After that, state streaming and every command (start/stop, soothing
 level, sticky white noise, …) go straight to the device on port 8443.
 
-> Status: **foundation.** The vendored local client
+> Status: **first cut of the HA integration.** The vendored local client
 > ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
-> is complete and proven against a real SNOO. The Home Assistant wiring
-> (config flow, update coordinator, entity platforms) is being built on top of
-> it. Goal: eventually upstream local support to
+> is complete and proven against a real SNOO. The Home Assistant layer — config
+> flow (with zeroconf discovery), a push update coordinator, and entity
+> platforms — is implemented and passes syntax/JSON checks, but has **not yet
+> been loaded in a running Home Assistant**; that's the next step. Goal:
+> eventually upstream local support to
 > [`python-snoo`](https://github.com/sanghviharshit/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
 
@@ -82,10 +84,27 @@ Home Assistant needs — there are no extra packages to install in the container
 
 ```
 custom_components/snoo_local/
-  __init__.py       integration entry point
-  const.py          domain + config keys
+  __init__.py       setup/unload of a config entry
+  config_flow.py    cloud login -> device pick -> store local token (+ zeroconf)
+  coordinator.py    push update coordinator (background SSE reader thread)
+  entity.py         shared base entity (device info, command helper)
+  sensor.py         status + Wi-Fi signal
+  switch.py         session on/off, sticky white noise
+  select.py         soothing level
+  const.py          domain + config keys + level maps
   manifest.json     HA integration metadata
   snoo_local.py     vendored, dependency-free SNOO client (cloud auth + local API)
+  strings.json, translations/en.json   UI text
 tools/
   snoo_cli.py       developer CLI for testing the client from a dev machine
 ```
+
+## Entities
+
+| Entity | Platform | What it does |
+|--------|----------|--------------|
+| Session | switch | Start / stop a soothing session |
+| White noise | switch | Sticky white noise on/off |
+| Soothing level | select | Baseline / Level 1–4 (also starts motion) |
+| Status | sensor | Current state-machine state |
+| Signal strength | sensor | Wi-Fi RSSI (diagnostic, disabled by default) |
