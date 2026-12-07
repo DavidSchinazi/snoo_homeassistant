@@ -124,15 +124,60 @@ class SnooDevice:
 
     serial: str
     name: str
-    device_id: str
     local_token: str
     cert_fp: str = ""
+    token_expiry: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def mdns_id(self) -> str:
+        """Short id the SNOO uses on the LAN: the first 4 digits of the serial.
+
+        The cloud device record has **no** ``id`` field — only ``serialNumber``
+        (e.g. ``3286204726327812``). The device advertises itself over mDNS as
+        ``Snoo_<first-4-of-serial>._snoo._tcp.local.`` (with a matching
+        ``id=<first-4>`` TXT record), and its certificate CN / SRV target host is
+        ``Snoo_<first-4>.local``. Verified against real devices: serial
+        ``3286…`` -> ``Snoo_3286``.
+        """
+        return self.serial[:4]
+
+    @property
+    def instance_name(self) -> str:
+        """mDNS service instance name, e.g. ``Snoo_3286``."""
+        return f"Snoo_{self.mdns_id}"
+
+    @property
     def sni(self) -> str:
-        """TLS server name the device presents (cert CN is ``Snoo_<id>.local``)."""
-        return f"Snoo_{self.device_id}.local"
+        """TLS server name / cert CN the device presents (``Snoo_<id>.local``)."""
+        return f"{self.instance_name}.local"
+
+
+def parse_devices(data: dict[str, Any]) -> list[SnooDevice]:
+    """Turn a ``/devices`` response body into :class:`SnooDevice` objects.
+
+    Split out from :func:`fetch_devices` so this (network-free) parsing can be
+    unit-tested against a captured response shape. A device is included only if
+    it has a local token and a serial long enough to derive its LAN name from.
+    """
+    devices: list[SnooDevice] = []
+    for dev in data.get("snoo", []):
+        local = dev.get("localConnection") or {}
+        token = local.get("token")
+        serial = str(dev.get("serialNumber", ""))
+        if not token or len(serial) < 4:
+            continue
+        devices.append(
+            SnooDevice(
+                serial=serial,
+                name=dev.get("name", "SNOO"),
+                local_token=token,
+                cert_fp=local.get("certFp", ""),
+                token_expiry=str(local.get("tokenExpiry", "")),
+                raw=dev,
+            )
+        )
+    return devices
 
 
 def fetch_devices(id_token: str) -> list[SnooDevice]:
@@ -152,24 +197,7 @@ def fetch_devices(id_token: str) -> list[SnooDevice]:
         raise SnooAuthError(f"Device list {exc.code}: {detail}") from exc
     except OSError as exc:
         raise SnooAuthError(f"Cannot reach Happiest Baby API: {exc}") from exc
-
-    devices: list[SnooDevice] = []
-    for dev in data.get("snoo", []):
-        local = dev.get("localConnection") or {}
-        token = local.get("token")
-        if not token:
-            continue
-        devices.append(
-            SnooDevice(
-                serial=dev.get("serialNumber", ""),
-                name=dev.get("name", "SNOO"),
-                device_id=str(dev.get("id", "")),
-                local_token=token,
-                cert_fp=local.get("certFp", ""),
-                raw=dev,
-            )
-        )
-    return devices
+    return parse_devices(data)
 
 
 # --- Local: talk to the device on the LAN ----------------------------------

@@ -4,23 +4,22 @@
     "step": {
       "user": {
         "title": "Connect to your SNOO",
-        "description": "Sign in to your Happiest Baby account once so Home Assistant can mint the device's local token. Your password is not stored — only a refresh token and the device's local token are saved. After setup, all control happens over your LAN.",
+        "description": "Sign in to your Happiest Baby account once so Home Assistant can mint the device's local token. Your password is not stored — only a refresh token and the device's local token are saved. No IP address is needed: the SNOO is found on your network automatically, and all control happens over your LAN.",
         "data": {
           "email": "Email",
-          "password": "Password",
-          "host": "SNOO IP address"
+          "password": "Password"
         }
       },
       "device": {
         "title": "Choose a SNOO",
         "data": {
-          "device_id": "Device"
+          "serial": "Device"
         }
       }
     },
     "error": {
       "invalid_auth": "Could not sign in. Check your email and password.",
-      "cannot_connect": "Signed in, but could not reach the SNOO at that IP address on the local network.",
+      "cannot_connect": "Signed in, but could not find that SNOO on your network. Make sure it is powered on and connected to the same network as Home Assistant.",
       "no_devices": "No SNOO with local support was found on this account."
     },
     "abort": {

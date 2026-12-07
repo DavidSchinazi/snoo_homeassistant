@@ -113,3 +113,50 @@ def test_level_map_round_trips() -> None:
     # Every option maps to an arg, and the device turns that arg into a state.
     for option, arg in sl.LEVELS.items():
         assert arg in ("BASELINE", "LEVEL1", "LEVEL2", "LEVEL3", "LEVEL4")
+
+
+# Shape taken from a real /hds/me/v11/devices response: note there is NO "id"
+# field — the device's LAN name is derived from the first 4 serial digits.
+SAMPLE_DEVICES = {
+    "snoo": [
+        {
+            "serialNumber": "3286204726327812",
+            "name": "Harrison's SNOO",
+            "firmwareVersion": "v1.15.08",
+            "localConnection": {
+                "token": "a-local-token",
+                "tokenExpiry": "1799999999",
+                "certFp": "abc123==",
+            },
+        },
+        {  # no local token -> skipped
+            "serialNumber": "0594111111111111",
+            "name": "Other",
+            "localConnection": {},
+        },
+    ]
+}
+
+
+def test_parse_devices_derives_lan_name_from_serial() -> None:
+    devices = sl.parse_devices(SAMPLE_DEVICES)
+    assert len(devices) == 1  # the token-less device is skipped
+    dev = devices[0]
+    assert dev.serial == "3286204726327812"
+    assert dev.name == "Harrison's SNOO"
+    assert dev.local_token == "a-local-token"
+    assert dev.cert_fp == "abc123=="
+    assert dev.token_expiry == "1799999999"
+    # The crux: Snoo_<first 4 of serial>, matching the mDNS advertisement.
+    assert dev.mdns_id == "3286"
+    assert dev.instance_name == "Snoo_3286"
+    assert dev.sni == "Snoo_3286.local"
+
+
+def test_parse_devices_skips_unusable() -> None:
+    assert sl.parse_devices({}) == []
+    assert sl.parse_devices({"snoo": [{"serialNumber": "12"}]}) == []  # no token
+    # Token present but serial too short to derive a LAN name -> skipped.
+    assert sl.parse_devices(
+        {"snoo": [{"serialNumber": "12", "localConnection": {"token": "x"}}]}
+    ) == []

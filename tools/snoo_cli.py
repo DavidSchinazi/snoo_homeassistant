@@ -19,8 +19,9 @@ LAN.
     python3 tools/snoo_cli.py whitenoise on
     python3 tools/snoo_cli.py stop
 
-The device IP defaults to $SNOO_IP (fallback 192.168.2.10); override per run
-with SNOO_IP=... . Cache dir: $SNOO_HA_HOME (fallback ~/.snoo_ha).
+The device address defaults to its mDNS name (e.g. Snoo_3286.local, which macOS
+resolves via Bonjour); override per run with SNOO_IP=... (an IP or hostname).
+Cache dir: $SNOO_HA_HOME (fallback ~/.snoo_ha).
 """
 
 from __future__ import annotations
@@ -78,13 +79,15 @@ def cmd_login() -> None:
     dev = devices[0]
     if len(devices) > 1:
         print(f"Multiple devices; using the first ({dev.name}).")
-    host = DEFAULT_IP
+    # Default to the mDNS name (macOS resolves .local via Bonjour); override
+    # with SNOO_IP=... if name resolution isn't available.
+    host = os.environ.get("SNOO_IP") or dev.sni
     _save_private(
         DEVICE_CACHE,
         {
             "serial": dev.serial,
             "name": dev.name,
-            "device_id": dev.device_id,
+            "instance": dev.instance_name,
             "token": dev.local_token,
             "cert_fp": dev.cert_fp,
             "sni": dev.sni,
@@ -100,7 +103,7 @@ def _device() -> snoo_local.SnooLocalDevice:
         print("No cached device. Run: python3 tools/snoo_cli.py login")
         sys.exit(1)
     d = json.loads(DEVICE_CACHE.read_text())
-    host = os.environ.get("SNOO_IP", d.get("host", DEFAULT_IP))
+    host = os.environ.get("SNOO_IP") or d.get("host") or d.get("sni") or DEFAULT_IP
     return snoo_local.SnooLocalDevice(
         host=host, token=d["token"], sni=d["sni"], cert_fp=d.get("cert_fp", "")
     )

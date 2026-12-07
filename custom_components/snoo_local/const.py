@@ -22,11 +22,13 @@ MODEL = "SNOO Smart Sleeper"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_REFRESH_TOKEN = "refresh_token"
-CONF_HOST = "host"
 CONF_TOKEN = "token"
+CONF_TOKEN_EXPIRY = "token_expiry"
 CONF_CERT_FP = "cert_fp"
 CONF_SERIAL = "serial"
-CONF_DEVICE_ID = "device_id"
+# The device's stable mDNS instance name (e.g. "Snoo_3286"); its LAN IP is
+# resolved from this at runtime, so no address is stored.
+CONF_INSTANCE = "instance"
 CONF_SNI = "sni"
 
 # Soothing level: map between the device's state-machine state names, the

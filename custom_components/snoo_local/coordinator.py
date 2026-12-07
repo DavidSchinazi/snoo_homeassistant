@@ -1,22 +1,25 @@
 """Update coordinator for the local SNOO integration.
 
 The device's ``/state`` endpoint is a push stream (Server-Sent Events), so this
-coordinator does not poll. It fetches one snapshot at setup to confirm
-connectivity and seed data, then runs a dedicated background thread that reads
-the blocking SSE stream and pushes each update onto the Home Assistant event
-loop via :meth:`async_set_updated_data`.
+coordinator does not poll. It resolves the SNOO's current LAN address from its
+mDNS instance name, fetches one snapshot at setup to confirm connectivity and
+seed data, then runs a dedicated background thread that reads the blocking SSE
+stream and pushes each update onto the Home Assistant event loop via
+:meth:`async_set_updated_data`. The address is re-resolved before every
+(re)connect, so a DHCP lease change heals itself.
 """
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import DOMAIN, LOGGER
+from .discovery import async_resolve_host
 from .snoo_local import SnooLocalDevice, SnooLocalError
 
 if TYPE_CHECKING:
@@ -36,6 +39,7 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass: HomeAssistant,
         entry: "SnooLocalConfigEntry",
         device: SnooLocalDevice,
+        instance_name: str,
     ) -> None:
         super().__init__(
             hass,
@@ -45,21 +49,44 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=None,  # push, not poll
         )
         self.device = device
+        self.instance_name = instance_name
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     async def async_setup(self) -> None:
-        """Confirm connectivity, seed state, and start the background reader.
+        """Resolve the device, confirm connectivity, and start the reader.
 
-        Raises :class:`SnooLocalError` if the first snapshot can't be fetched,
-        which the setup entry turns into ``ConfigEntryNotReady``.
+        Raises :class:`SnooLocalError` if the device can't be found on the
+        network or the first snapshot can't be fetched, which the setup entry
+        turns into ``ConfigEntryNotReady``.
         """
+        await self._async_resolve_host()
         data = await self.hass.async_add_executor_job(self.device.get_state)
         self.async_set_updated_data(data)
         self._thread = threading.Thread(
             target=self._run_stream, name=f"{DOMAIN}_stream", daemon=True
         )
         self._thread.start()
+
+    async def _async_resolve_host(self) -> None:
+        """Resolve the mDNS instance name and point the client at the result."""
+        host = await async_resolve_host(self.hass, self.instance_name)
+        if not host:
+            raise SnooLocalError(
+                f"Could not find {self.instance_name} on the network via mDNS"
+            )
+        self.device.host = host
+
+    def _resolve_host_blocking(self) -> None:
+        """Re-resolve the host from the reader thread (best effort)."""
+        try:
+            host = asyncio.run_coroutine_threadsafe(
+                async_resolve_host(self.hass, self.instance_name), self.hass.loop
+            ).result(10)
+        except Exception:  # noqa: BLE001 - keep the last known host on any failure
+            return
+        if host:
+            self.device.host = host
 
     async def async_refresh_once(self) -> None:
         """Fetch a single snapshot now (used right after sending a command)."""
@@ -73,6 +100,8 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _run_stream(self) -> None:
         """Background thread: read the SSE stream, push updates to the loop."""
         while not self._stop.is_set():
+            # Re-resolve first so a DHCP change is picked up on reconnect.
+            self._resolve_host_blocking()
             try:
                 for state in self.device.stream_state(should_stop=self._stop.is_set):
                     if self._stop.is_set():

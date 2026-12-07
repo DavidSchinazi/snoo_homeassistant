@@ -14,9 +14,10 @@ level, sticky white noise, …) go straight to the device on port 8443.
 > is complete and proven against a real SNOO. The Home Assistant layer — config
 > flow (with zeroconf discovery), a push update coordinator, and entity
 > platforms — is implemented, imports cleanly against Home Assistant 2026.12.0,
-> and passes a unit suite (client SSE/command parsing + entity logic). It has
-> **not yet been loaded end-to-end in a running Home Assistant**; that's the
-> next step. Goal:
+> and passes a unit suite (client SSE/command parsing, cloud-response parsing,
+> and entity logic). Setup needs no IP address: the device is found and
+> re-resolved over mDNS. It has **not yet been loaded end-to-end in a running
+> Home Assistant**; that's the next step. Goal:
 > eventually upstream local support to
 > [`python-snoo`](https://github.com/sanghviharshit/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
@@ -26,7 +27,7 @@ level, sticky white noise, …) go straight to the device on port 8443.
 | Layer | When | What |
 |-------|------|------|
 | **Cloud** (Amazon Cognito + Happiest Baby API) | Once, at setup | Log in, read the account's devices, grab each SNOO's `localConnection` token + certificate fingerprint. |
-| **Local** (device HTTPS on `:8443`) | Every read/command | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert is pinned by fingerprint. |
+| **Local** (device HTTPS on `:8443`) | Every read/command | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert is pinned by fingerprint. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 
 The local client is **dependency-free** (Python standard library only), so the
 integration needs no `pip install` step — which is what makes the
@@ -44,8 +45,10 @@ python3 tools/snoo_cli.py level 2
 python3 tools/snoo_cli.py stop
 ```
 
-The device IP defaults to `192.168.2.10`; override with `SNOO_IP=…`. Cached
-credentials live in `~/.snoo_ha/` (outside the repo, `0600`), never in git.
+The device address defaults to its mDNS name (e.g. `Snoo_3286.local`, which
+macOS resolves via Bonjour); override with `SNOO_IP=…` (an IP or hostname).
+Cached credentials live in `~/.snoo_ha/` (outside the repo, `0600`), never in
+git.
 
 ## Coexistence with the built-in SNOO integration
 
@@ -108,6 +111,7 @@ custom_components/snoo_local/
   __init__.py       setup/unload of a config entry
   config_flow.py    cloud login -> device pick -> store local token (+ zeroconf)
   coordinator.py    push update coordinator (background SSE reader thread)
+  discovery.py      resolve the device's LAN address from its mDNS name
   entity.py         shared base entity (device info, command helper)
   sensor.py         status + Wi-Fi signal
   switch.py         session on/off, sticky white noise
