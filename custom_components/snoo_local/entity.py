@@ -1,17 +1,14 @@
-"""Base entity for the local SNOO integration."""
+"""Base entity for the SNOO integration."""
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .snoo_local import SnooLocalError
-
 from .const import DOMAIN, MANUFACTURER, MODEL
-from .coordinator import SnooLocalCoordinator
+from .coordinator import SnooCoordinator
 
 
 def as_bool(value: Any) -> bool:
@@ -21,12 +18,16 @@ def as_bool(value: Any) -> bool:
     return bool(value)
 
 
-class SnooLocalEntity(CoordinatorEntity[SnooLocalCoordinator]):
-    """Common device info + state access for SNOO entities."""
+class SnooLocalEntity(CoordinatorEntity[SnooCoordinator]):
+    """Common device info + state access for SNOO entities.
+
+    Works with either coordinator channel (LAN or cloud): both expose the same
+    normalized ``coordinator.data`` and the same command methods.
+    """
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator: SnooLocalCoordinator, key: str) -> None:
+    def __init__(self, coordinator: SnooCoordinator, key: str) -> None:
         super().__init__(coordinator)
         serial = coordinator.device_unique_id
         self._attr_unique_id = f"{serial}_{key}"
@@ -42,11 +43,3 @@ class SnooLocalEntity(CoordinatorEntity[SnooLocalCoordinator]):
     def _state_machine(self) -> dict[str, Any]:
         """The device's current ``state_machine`` block (or empty)."""
         return (self.coordinator.data or {}).get("state_machine", {})
-
-    async def async_send(self, func: Callable[..., Any], *args: Any) -> None:
-        """Run a blocking device command, then refresh state once."""
-        try:
-            await self.hass.async_add_executor_job(func, *args)
-        except SnooLocalError as err:
-            raise HomeAssistantError(f"SNOO command failed: {err}") from err
-        await self.coordinator.async_refresh_once()

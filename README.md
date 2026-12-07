@@ -5,25 +5,29 @@ Sleeper](https://www.happiestbaby.com/products/snoo-smart-bassinet) **locally**,
 over your LAN, via the bassinet's undocumented on-device HTTPS API — instead of
 round-tripping every command through Happiest Baby's cloud.
 
-The cloud is contacted only at startup — to authenticate (the same sign-in the
-built-in SNOO integration does) and read each device's local token. After that,
-state streaming and every command (start/stop, soothing level, sticky white
-noise, …) go straight to the device on port 8443; no address or cloud token is
-stored between restarts.
+The cloud is contacted at startup — to authenticate and read each device's
+local token. After that, state streaming and every command (start/stop,
+soothing level, sticky white noise, …) go straight to the device on port 8443;
+no address or cloud token is stored between restarts.
 
-> Status: **first cut of the HA integration.** The vendored local client
+If a SNOO can't be reached on the LAN, that device falls back to being driven
+through the Happiest Baby cloud instead, so the integration keeps working while
+the device is offline locally. The logs say, per device, which channel is in
+use.
+
+> Status: **early, under active development.** The vendored local client
 > ([`custom_components/snoo_local/snoo_local.py`](custom_components/snoo_local/snoo_local.py))
-> is complete and proven against a real SNOO. The Home Assistant layer — an
-> account-based config flow (one entry per Happiest Baby account, mirroring the
-> built-in integration's hub model; a SNOO found on the LAN via mDNS opens that
-> same account login), a push update coordinator, and entity
-> platforms — is implemented, imports cleanly against Home Assistant 2026.12.0,
-> and passes a unit suite (client SSE/command parsing, cloud-response parsing,
-> and entity logic). Setup needs no IP address: the device is found and
-> re-resolved over mDNS. It has **not yet been loaded end-to-end in a running
-> Home Assistant**; that's the next step. Goal:
-> eventually upstream local support to
-> [`python-snoo`](https://github.com/sanghviharshit/python-snoo) and the
+> is proven against a real SNOO. The Home Assistant layer — an account-based
+> config flow (one entry per Happiest Baby account; a SNOO found on the LAN via
+> mDNS opens that same account login), per-device push coordinators that use the
+> LAN when a device is reachable and fall back to the cloud when it isn't, and
+> entity platforms — is implemented, imports cleanly against Home Assistant
+> 2026.12.0, and passes a unit suite (client SSE/command parsing, cloud-response
+> parsing, cloud-state normalization, and entity logic). Setup needs no IP
+> address: the device is found and re-resolved over mDNS. The local path has
+> been loaded in a running Home Assistant; the **cloud fallback is new and not
+> yet exercised end-to-end**. Goal: eventually upstream local support to
+> [`python-snoo`](https://github.com/Lash-L/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
 
 ## How it works
@@ -31,12 +35,15 @@ stored between restarts.
 | Layer | When | What |
 |-------|------|------|
 | **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate (same as the built-in integration) and read the account's devices to grab each SNOO's `localConnection` token + certificate fingerprint. |
-| **Local** (device HTTPS on `:8443`) | Every read/command | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert is pinned by fingerprint. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
+| **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert's fingerprint is logged alongside the cloud's recorded fingerprint for debugging but is not pinned — the cloud record can go stale (e.g. after the SNOO is re-provisioned), and the local token is what authenticates the session. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
+| **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
-The local client is **dependency-free** (Python standard library only), so the
-integration needs no `pip install` step — which is what makes the
-symlink + `git pull` + restart deployment below work on a Dockerised Home
-Assistant.
+The local path is **dependency-free** (Python standard library only). The cloud
+fallback uses `python-snoo`, declared as a requirement; Home Assistant installs
+it automatically on first setup, and if you already run the official Snoo
+integration it is already present. The symlink + `git pull` + restart
+deployment below still works on a Dockerised Home Assistant — only that one
+package is fetched, and only when a cloud fallback is first needed.
 
 ## Try it from your Mac (no Home Assistant needed)
 
@@ -88,9 +95,11 @@ cd <data-volume-root>/snoo_homeassistant && git pull
 # then restart Home Assistant
 ```
 
-Because everything the integration imports lives under
-`custom_components/snoo_local/` (the client is vendored), the symlink is all
-Home Assistant needs — there are no extra packages to install in the container.
+The local path lives entirely under `custom_components/snoo_local/` (the client
+is vendored), so for LAN-only use the symlink is all Home Assistant needs. The
+one declared requirement, `python-snoo`, is pulled in only for the cloud
+fallback; Home Assistant installs it automatically, and it is already present if
+you run the official Snoo integration.
 
 ## Development & tests
 
@@ -115,17 +124,18 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
 
 ```
 custom_components/snoo_local/
-  __init__.py       setup/unload of a config entry
+  __init__.py       setup/unload of a config entry; LAN-or-cloud per device
   config_flow.py    account sign-in (stores username/password) + reauth + zeroconf
-  coordinator.py    per-device push coordinator (background SSE reader thread)
+  coordinator.py    base + local push coordinator (background SSE reader thread)
+  cloud.py          cloud fallback coordinator (python-snoo, MQTT push)
   discovery.py      resolve a device's LAN address from its mDNS name
-  entity.py         shared base entity (device info, command helper)
+  entity.py         shared base entity (device info, state access)
   sensor.py         status + Wi-Fi signal
   switch.py         session on/off, sticky white noise
   select.py         soothing level
   const.py          domain + config keys + level maps
   manifest.json     HA integration metadata
-  snoo_local.py     vendored, dependency-free SNOO client (cloud auth + local API)
+  snoo_local.py     vendored, dependency-free local SNOO client (cloud auth + local API)
   strings.json, translations/en.json   UI text
 tools/
   snoo_cli.py       developer CLI for testing the client from a dev machine

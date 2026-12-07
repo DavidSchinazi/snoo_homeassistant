@@ -1,12 +1,11 @@
 """Config flow for the local SNOO integration.
 
-Mirrors the core ``snoo`` integration's hub model: one entry per Happiest Baby
-account. The username and password are stored and used to authenticate at every
-startup (and re-collected by a reauth step when they stop working). The entry
-owns every SNOO on that account — so, since prod and debug units can live on
-separate accounts, signing in with one account never touches another's devices.
-Local tokens, cert fingerprints and mDNS names are fetched fresh from the cloud
-at setup, never persisted.
+One entry per Happiest Baby account. The username and password are stored and
+used to authenticate at every startup (and re-collected by a reauth step when
+they stop working). The entry owns every SNOO on that account — so, since prod
+and debug units can live on separate accounts, signing in with one account
+never touches another's devices. Local tokens, cert fingerprints and mDNS names
+are fetched fresh from the cloud at setup, never persisted.
 """
 
 from __future__ import annotations
@@ -96,7 +95,7 @@ class SnooLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
-    # -- Reauth: re-collect the password, mirroring the core integration -----
+    # -- Reauth: re-collect the password after the stored one stops working --
 
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]

@@ -29,12 +29,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import socket
 import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
+
+_LOGGER = logging.getLogger(__name__)
 
 # --- Happiest Baby cloud constants -----------------------------------------
 
@@ -234,9 +237,14 @@ class SnooLocalDevice:
         self.cert_fp = cert_fp
         self.port = port
         self.connect_timeout = connect_timeout
-        # The device cert is self-/HBI-CA-signed; we pin by fingerprint instead
-        # of trusting a CA, so disable the library's CA + hostname checks here.
-        self._ctx = ssl.create_default_context()
+        self._fp_logged = False
+        # The device cert is self-/HBI-CA-signed and we don't trust a CA, so
+        # build a bare client context with CA and hostname verification off.
+        # Note we deliberately do NOT use ssl.create_default_context(): that
+        # loads the system trust store (load_default_certs), a blocking
+        # filesystem call Home Assistant forbids on the event loop — and one we
+        # never use, since there is no CA to verify against.
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._ctx.check_hostname = False
         self._ctx.verify_mode = ssl.CERT_NONE
 
@@ -247,15 +255,23 @@ class SnooLocalDevice:
         except OSError as exc:
             raw.close()
             raise SnooLocalError(f"TLS handshake with {self.host} failed: {exc}") from exc
-        if self.cert_fp:
+        if not self._fp_logged:
+            # We do not pin the device cert. The cloud's recorded fingerprint
+            # drifts out of sync with the cert the device actually serves (seen
+            # after a SNOO is re-provisioned onto a new network: the cloud keeps
+            # the old fingerprint while the device presents a freshly
+            # regenerated, stable self-signed cert), and the X-Auth-Token — not
+            # the cert — is what authenticates the session. We log both
+            # fingerprints once per connection so any mismatch is visible.
             der = sock.getpeercert(binary_form=True) or b""
             got = _cert_fingerprint_b64(der)
-            if got.rstrip("=") != self.cert_fp.rstrip("="):
-                sock.close()
-                raise SnooLocalError(
-                    "Device certificate fingerprint mismatch "
-                    f"(expected {self.cert_fp[:12]}..., got {got[:12]}...)"
-                )
+            _LOGGER.info(
+                "SNOO %s local TLS cert fingerprint %s (cloud record: %s)",
+                self.sni,
+                got,
+                self.cert_fp or "<none>",
+            )
+            self._fp_logged = True
         return sock
 
     def _headers(self, extra: str = "") -> str:

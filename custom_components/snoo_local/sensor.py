@@ -12,23 +12,23 @@ from homeassistant.components.sensor import (
 from homeassistant.const import EntityCategory, SIGNAL_STRENGTH_DECIBELS_MILLIWATT
 from homeassistant.core import HomeAssistant
 
-from .coordinator import SnooLocalCoordinator
+from .coordinator import SnooCoordinator
 from .entity import SnooLocalEntity
 
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-    from .coordinator import SnooLocalConfigEntry
+    from .coordinator import SnooConfigEntry
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: "SnooLocalConfigEntry",
+    entry: "SnooConfigEntry",
     async_add_entities: "AddConfigEntryEntitiesCallback",
 ) -> None:
     """Set up the SNOO sensors for every device on the account."""
     entities: list[SnooLocalEntity] = []
-    for coordinator in entry.runtime_data.values():
+    for coordinator in entry.runtime_data.coordinators.values():
         entities.append(SnooStatusSensor(coordinator))
         entities.append(SnooSignalSensor(coordinator))
     async_add_entities(entities)
@@ -40,7 +40,7 @@ class SnooStatusSensor(SnooLocalEntity, SensorEntity):
     _attr_translation_key = "status"
     _attr_icon = "mdi:state-machine"
 
-    def __init__(self, coordinator: SnooLocalCoordinator) -> None:
+    def __init__(self, coordinator: SnooCoordinator) -> None:
         super().__init__(coordinator, "status")
 
     @property
@@ -57,7 +57,7 @@ class SnooSignalSensor(SnooLocalEntity, SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
 
-    def __init__(self, coordinator: SnooLocalCoordinator) -> None:
+    def __init__(self, coordinator: SnooCoordinator) -> None:
         super().__init__(coordinator, "rssi")
 
     @property

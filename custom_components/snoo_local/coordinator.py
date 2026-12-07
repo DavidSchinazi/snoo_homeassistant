@@ -1,44 +1,72 @@
-"""Update coordinator for the local SNOO integration.
+"""Update coordinators for the SNOO integration.
 
-One coordinator per device, mirroring the core ``snoo`` hub model: an account
-config entry owns a ``dict[serial, SnooLocalCoordinator]``. The device's
-``/state`` endpoint is a push stream (Server-Sent Events), so this does not
-poll. It resolves the SNOO's current LAN address from its mDNS instance name,
-fetches one snapshot at setup to confirm connectivity and seed data, then runs a
-dedicated background thread that reads the blocking SSE stream and pushes each
-update onto the Home Assistant event loop. The address is re-resolved before
-every (re)connect, so a DHCP lease change heals itself.
+An account config entry owns one coordinator per SNOO. Each SNOO is driven over
+whichever channel is reachable: the on-device LAN API when the bassinet can be
+found on the local network (:class:`SnooLocalCoordinator`), otherwise the
+Happiest Baby cloud (:class:`SnooCloudCoordinator`, in :mod:`.cloud`). Both
+feed the entities the same normalized state dict and expose the same async
+command methods, so the entity code never has to know which channel is in use.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
+from abc import abstractmethod
+from dataclasses import dataclass, field
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import DOMAIN, LOGGER
+from .const import DOMAIN, LEVEL_OPTION_TO_ARG, LOGGER
 from .discovery import async_resolve_host
 from .snoo_local import SnooDevice, SnooLocalDevice, SnooLocalError
 
-# Delay before reconnecting after the stream drops or errors.
+# Delay before reconnecting after the local stream drops or errors.
 RECONNECT_DELAY = 5.0
 
 
-class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Streams state from one SNOO and relays commands to it."""
+def normalize_cloud_state(data: Any) -> dict[str, Any]:
+    """Map a ``python-snoo`` ``SnooData`` onto the dict the entities read.
 
-    config_entry: "SnooLocalConfigEntry"
+    The local ``/state`` payload and the cloud ``SnooData`` share the same
+    device field names, so this only has to pick out the handful the entities
+    use. Duck-typed on purpose (reads ``.state_machine.*`` and ``.rx_signal``)
+    so it can be unit-tested without ``python-snoo`` installed. ``state`` is a
+    ``StrEnum`` at runtime, so ``str()`` yields the device's state name
+    (e.g. ``"BASELINE"``), exactly as the local API reports it.
+    """
+    sm = data.state_machine
+    return {
+        "state_machine": {
+            "state": str(sm.state),
+            "is_active_session": sm.is_active_session,
+            "sticky_white_noise": sm.sticky_white_noise,
+        },
+        "rx_signal": data.rx_signal,
+    }
+
+
+class SnooCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Base coordinator: shared identity and the channel-agnostic command API.
+
+    Subclasses drive one SNOO over a specific channel and must populate
+    ``self.data`` with the normalized state dict and implement the four command
+    methods below. ``connection`` names the channel ("local" or "cloud") for
+    logging and diagnostics.
+    """
+
+    config_entry: "SnooConfigEntry"
+    connection: str = "unknown"
 
     def __init__(
         self,
         hass: HomeAssistant,
-        entry: "SnooLocalConfigEntry",
+        entry: "SnooConfigEntry",
         device: SnooDevice,
-        client: SnooLocalDevice,
     ) -> None:
         super().__init__(
             hass,
@@ -48,8 +76,43 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=None,  # push, not poll
         )
         self.device = device
-        self.client = client
         self.device_unique_id = device.serial
+
+    async def async_setup(self) -> None:
+        """Bring the channel up and seed initial data. Raises on failure."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def async_start(self) -> None:
+        """Start a soothing session."""
+
+    @abstractmethod
+    async def async_stop(self) -> None:
+        """Stop the session (return the device to ONLINE)."""
+
+    @abstractmethod
+    async def async_set_white_noise(self, on: bool) -> None:
+        """Turn sticky white noise on or off."""
+
+    @abstractmethod
+    async def async_set_level(self, option: str) -> None:
+        """Set the soothing level (a ``LEVEL_OPTIONS`` string)."""
+
+
+class SnooLocalCoordinator(SnooCoordinator):
+    """Streams state from one SNOO over the LAN and relays commands to it."""
+
+    connection = "local"
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: "SnooConfigEntry",
+        device: SnooDevice,
+        client: SnooLocalDevice,
+    ) -> None:
+        super().__init__(hass, entry, device)
+        self.client = client
         self.instance_name = device.instance_name
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -99,6 +162,26 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         self.async_set_updated_data(data)
 
+    async def _run_command(self, func: Any, *args: Any) -> None:
+        """Run a blocking device command, then refresh state once."""
+        try:
+            await self.hass.async_add_executor_job(func, *args)
+        except SnooLocalError as err:
+            raise HomeAssistantError(f"SNOO command failed: {err}") from err
+        await self.async_refresh_once()
+
+    async def async_start(self) -> None:
+        await self._run_command(self.client.start)
+
+    async def async_stop(self) -> None:
+        await self._run_command(self.client.stop)
+
+    async def async_set_white_noise(self, on: bool) -> None:
+        await self._run_command(self.client.set_white_noise, on)
+
+    async def async_set_level(self, option: str) -> None:
+        await self._run_command(self.client.set_level, LEVEL_OPTION_TO_ARG[option])
+
     def _run_stream(self) -> None:
         """Background thread: read the SSE stream, push updates to the loop."""
         while not self._stop.is_set():
@@ -124,4 +207,17 @@ class SnooLocalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await super().async_shutdown()
 
 
-type SnooLocalConfigEntry = ConfigEntry[dict[str, SnooLocalCoordinator]]
+@dataclass
+class SnooRuntimeData:
+    """What an account config entry carries at runtime.
+
+    ``coordinators`` is keyed by device serial. ``snoo`` is the shared
+    ``python-snoo`` client, created only when at least one device fell back to
+    the cloud channel; it is disconnected on unload.
+    """
+
+    coordinators: dict[str, SnooCoordinator] = field(default_factory=dict)
+    snoo: Any = None
+
+
+type SnooConfigEntry = ConfigEntry[SnooRuntimeData]
