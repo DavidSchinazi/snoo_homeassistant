@@ -49,12 +49,6 @@ for HA 2026.12.0 yet.
 
 ## Open questions / not yet decided
 
-### Device key change
-The public-key pin (see [reverse-engineering](reverse-engineering.md)) fails if
-the device ever generates a new key (factory reset?), until the cloud's
-`certFp` catches up. A failed command re-fetches `certFp` along with the token,
-but nobody has watched this happen yet.
-
 ### Manifest `loggers`
 `manifest.json` has `"loggers": ["snoo"]` (inherited from core), but this code
 logs under `custom_components.snoo_local.*`.
