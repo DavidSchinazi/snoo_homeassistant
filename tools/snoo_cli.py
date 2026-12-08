@@ -7,7 +7,7 @@ will work in HA. It is a dev tool only and is not loaded by Home Assistant.
 
 First run ``login`` once: it authenticates to the Happiest Baby cloud, caches
 your Cognito *refresh token* (never the password) and the discovered device's
-local token + cert fingerprint to files OUTSIDE the repo
+local token + public-key pin (``certFp``) to files OUTSIDE the repo
 (``~/.snoo_ha/``), then every other command talks only to the device on the
 LAN.
 

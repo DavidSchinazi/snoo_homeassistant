@@ -117,7 +117,10 @@ you run the official Snoo integration.
 ## Development & tests
 
 `tests/test_client.py` is **standard-library only** — no Home Assistant needed —
-so it runs anywhere (including on the Pi's Python):
+so it runs anywhere (including on the Pi's Python). Among other things it checks
+the public-key pin against throwaway certificates made with openssl: the hash
+matches openssl's, a re-issued cert with the same key still passes, and a wrong
+pin or a malformed cert is refused:
 
 ```bash
 python3 -m pytest tests/test_client.py
@@ -163,6 +166,10 @@ What to look for:
   The retry logs the old and new token fingerprints and whether the token
   `changed` or stayed `UNCHANGED`, then `retry succeeded` or `retry failed too`.
   An `UNCHANGED` success means the first failure was transient, not the token.
+- **The device's TLS public key** is logged once per client at INFO as
+  `local TLS public key … (matches the cloud pin)`. A mismatch logs at WARNING
+  with both values (`does not match the cloud pin …; refusing to send the
+  token`), and the command or state stream fails with `SnooLocalPinError`.
 - **The scheduled token refresh** logs `next local token refresh in … h` and,
   when it runs, the old and new tokens with their expiries.
 

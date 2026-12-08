@@ -70,8 +70,9 @@ existing entities.
 ### Channel visibility in logs
 Local success logs at **INFO**, cloud fallback at **WARNING**. On a box whose
 logger is at WARNING (the Pi), a healthy local connection is invisible.
-Command failures, retries and failed token refreshes log at WARNING. The README's
-troubleshooting section documents raising the loggers.
+Command failures, retries, failed token refreshes and public-key pin
+mismatches log at WARNING. The README's troubleshooting section documents
+raising the loggers.
 - **Open:** is "normal = INFO, degraded = WARNING" the right split, or should the
   active channel always be visible?
 
