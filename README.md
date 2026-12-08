@@ -32,10 +32,11 @@ use.
 > (client SSE/command parsing, cloud-response parsing, on-device `/state`
 > parsing into the shared data type, the local and cloud command adapters, the
 > token-refresh retry, the refresh schedule, and switching channels at
-runtime). Setup needs
+> runtime). Setup needs
 > no IP address: the device is found and re-resolved over mDNS. The local path
-> runs in a live Home Assistant against a real SNOO; the **cloud fallback is not
-> yet exercised end-to-end**. Goal: eventually upstream local support to
+> runs in a live Home Assistant against a real SNOO, and the cloud fallback (at
+> setup, and switching both ways while running) has been exercised end-to-end
+> against it. Goal: eventually upstream local support to
 > [`python-snoo`](https://github.com/Lash-L/python-snoo) and the
 > [official Home Assistant SNOO integration](https://www.home-assistant.io/integrations/snoo/).
 
