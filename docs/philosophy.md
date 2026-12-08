@@ -57,8 +57,8 @@ Each device is driven over the LAN when reachable (mDNS → on-device `/state`
 SSE + `/command`), and falls back to the Happiest Baby cloud via `python-snoo`
 when it isn't — matching core's behaviour so the integration keeps working while
 a device is offline locally. The channel in use is logged per device (local =
-INFO, cloud fallback = WARNING). See [cert note](reverse-engineering.md) for why
-the cert is not pinned.
+INFO, cloud fallback = WARNING). See [cert note](reverse-engineering.md) for how
+the device's public key is pinned.
 
 This adds a real dependency — `python-snoo==0.8.3` in the manifest — so the
 "no pip install" property now holds only for the *local* path.

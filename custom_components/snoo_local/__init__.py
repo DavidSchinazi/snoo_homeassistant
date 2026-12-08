@@ -2,7 +2,7 @@
 
 Setup logs in to the Happiest Baby account and then makes one extra cloud call
 to read each device's ``localConnection`` block (the long-lived on-device token
-and cert fingerprint); those are handed to the coordinator, which uses them to
+and public-key pin); those are handed to the coordinator, which uses them to
 reach the bassinet directly over the LAN and falls back to the cloud if it
 cannot. Fetching them is best effort: if it fails, every device uses the cloud.
 """

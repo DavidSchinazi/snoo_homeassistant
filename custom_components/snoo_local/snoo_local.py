@@ -11,7 +11,7 @@ Two layers:
 * Cloud (one-time): :func:`cognito_login` / :func:`cognito_refresh` authenticate
   against Happiest Baby's Amazon Cognito pool, and :func:`fetch_devices` reads
   the account's devices to obtain, per SNOO, the ``localConnection`` block that
-  holds the long-lived local ``token`` and the device cert fingerprint
+  holds the long-lived local ``token`` and the device's public-key pin
   (``certFp``). This is the *only* time the cloud is contacted; the token it
   returns is what unlocks the on-device API below.
 
@@ -64,6 +64,10 @@ class SnooAuthError(Exception):
 
 class SnooLocalError(Exception):
     """Talking to the device's local API failed."""
+
+
+class SnooLocalPinError(SnooLocalError):
+    """The device's TLS public key does not match the cloud's ``certFp`` pin."""
 
 
 class SnooLocalResponseError(SnooLocalError):
@@ -239,8 +243,56 @@ def token_fingerprint(token: str | None) -> str:
     return f"...{token[-4:]} (sha256:{digest}, len {len(token)})"
 
 
-def _cert_fingerprint_b64(der: bytes) -> str:
-    return base64.b64encode(hashlib.sha256(der).digest()).decode()
+def _der_tlv(buf: bytes, i: int) -> tuple[int, int, int]:
+    """Read the DER element at ``buf[i]``: return ``(tag, content_start, end)``."""
+    if i + 2 > len(buf):
+        raise ValueError("truncated DER")
+    tag, length = buf[i], buf[i + 1]
+    i += 2
+    if length & 0x80:
+        n = length & 0x7F
+        if n == 0 or n > 4 or i + n > len(buf):
+            raise ValueError("bad DER length")
+        length = int.from_bytes(buf[i : i + n], "big")
+        i += n
+    if i + length > len(buf):
+        raise ValueError("truncated DER")
+    return tag, i, i + length
+
+
+def _spki_der(cert_der: bytes) -> bytes:
+    """Return the DER ``SubjectPublicKeyInfo`` of a DER X.509 certificate.
+
+    A tiny stdlib-only walk of ``Certificate -> tbsCertificate``: skip the
+    optional ``[0] version``, then serial, signature algorithm, issuer,
+    validity and subject; the next element is the SPKI. Raises ``ValueError``
+    on anything malformed.
+    """
+    tag, start, _ = _der_tlv(cert_der, 0)  # Certificate SEQUENCE
+    if tag != 0x30:
+        raise ValueError("certificate is not a SEQUENCE")
+    tag, i, tbs_end = _der_tlv(cert_der, start)  # tbsCertificate SEQUENCE
+    if tag != 0x30:
+        raise ValueError("tbsCertificate is not a SEQUENCE")
+    tag, _, end = _der_tlv(cert_der, i)
+    if tag == 0xA0:  # [0] EXPLICIT version
+        i = end
+    for _ in range(5):  # serial, signature, issuer, validity, subject
+        _, _, i = _der_tlv(cert_der, i)
+    tag, _, end = _der_tlv(cert_der, i)
+    if tag != 0x30 or end > tbs_end:
+        raise ValueError("SubjectPublicKeyInfo not found")
+    return cert_der[i:end]
+
+
+def spki_fingerprint_b64(cert_der: bytes) -> str:
+    """Base64 SHA-256 of the cert's public key (SPKI) — the cloud's ``certFp``.
+
+    This is the OkHttp / HPKP style public-key pin. It is *not* the hash of
+    the whole certificate: the SNOO re-issues its cert (new validity dates)
+    while keeping its key, and the cloud records the key's hash.
+    """
+    return base64.b64encode(hashlib.sha256(_spki_der(cert_der)).digest()).decode()
 
 
 class SnooLocalDevice:
@@ -249,10 +301,10 @@ class SnooLocalDevice:
     All methods are blocking (plain sockets); the Home Assistant layer runs
     them in the executor. ``host`` is the device IP; ``token`` is the
     ``localConnection.token`` from :func:`fetch_devices`; ``sni`` is the TLS
-    server name (``Snoo_<id>.local``); ``cert_fp`` is the expected SHA-256
-    fingerprint of the device cert — when set, each connection is verified
-    against it (certificate pinning), which both authenticates the device and
-    removes the need for a CA the device cert doesn't chain to.
+    server name (``Snoo_<id>.local``); ``cert_fp`` is the cloud's ``certFp``,
+    the base64 SHA-256 of the device cert's public key (SPKI). When set, every
+    connection is checked against it before the token is sent (public-key
+    pinning), which authenticates the device without a CA its cert chains to.
     """
 
     def __init__(
@@ -271,8 +323,9 @@ class SnooLocalDevice:
         self.port = port
         self.connect_timeout = connect_timeout
         self._fp_logged = False
-        # The device cert is self-/HBI-CA-signed and we don't trust a CA, so
-        # build a bare client context with CA and hostname verification off.
+        # The device cert is HBI-CA-signed and we don't have that CA, so build
+        # a bare client context with CA and hostname verification off;
+        # _check_pin authenticates the device by its public key instead.
         # Note we deliberately do NOT use ssl.create_default_context(): that
         # loads the system trust store (load_default_certs), a blocking
         # filesystem call Home Assistant forbids on the event loop — and one we
@@ -288,24 +341,55 @@ class SnooLocalDevice:
         except OSError as exc:
             raw.close()
             raise SnooLocalError(f"TLS handshake with {self.host} failed: {exc}") from exc
-        if not self._fp_logged:
-            # We do not pin the device cert. The cloud's recorded fingerprint
-            # drifts out of sync with the cert the device actually serves (seen
-            # after a SNOO is re-provisioned onto a new network: the cloud keeps
-            # the old fingerprint while the device presents a freshly
-            # regenerated, stable self-signed cert), and the X-Auth-Token — not
-            # the cert — is what authenticates the session. We log both
-            # fingerprints once per connection so any mismatch is visible.
-            der = sock.getpeercert(binary_form=True) or b""
-            got = _cert_fingerprint_b64(der)
-            _LOGGER.info(
-                "SNOO %s local TLS cert fingerprint %s (cloud record: %s)",
+        try:
+            self._check_pin(sock.getpeercert(binary_form=True) or b"")
+        except SnooLocalError:
+            sock.close()
+            raise
+        return sock
+
+    def _check_pin(self, cert_der: bytes) -> None:
+        """Verify the device's public key against ``cert_fp`` (when set).
+
+        Runs before any request, so the local token is never sent to a device
+        that fails the pin. With no ``cert_fp`` the key is only logged.
+        """
+        try:
+            got = spki_fingerprint_b64(cert_der)
+        except ValueError as exc:
+            if not self.cert_fp:
+                if not self._fp_logged:
+                    _LOGGER.warning(
+                        "SNOO %s TLS certificate unparseable (%s); no cloud pin, "
+                        "not checked",
+                        self.sni,
+                        exc,
+                    )
+                    self._fp_logged = True
+                return
+            raise SnooLocalPinError(
+                f"{self.sni} sent an unparseable TLS certificate: {exc}"
+            ) from exc
+        if self.cert_fp and got != self.cert_fp:
+            _LOGGER.warning(
+                "SNOO %s TLS public key %s does not match the cloud pin %s; "
+                "refusing to send the token (host %s)",
                 self.sni,
                 got,
-                self.cert_fp or "<none>",
+                self.cert_fp,
+                self.host,
+            )
+            raise SnooLocalPinError(
+                f"{self.sni} TLS public key {got} does not match pin {self.cert_fp}"
+            )
+        if not self._fp_logged:
+            _LOGGER.info(
+                "SNOO %s local TLS public key %s (%s)",
+                self.sni,
+                got,
+                "matches the cloud pin" if self.cert_fp else "no cloud pin, not checked",
             )
             self._fp_logged = True
-        return sock
 
     def _headers(self, extra: str = "") -> str:
         return (

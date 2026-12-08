@@ -45,8 +45,8 @@ use.
 
 | Layer | When | What |
 |-------|------|------|
-| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + certificate fingerprint. |
-| **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. The device cert's fingerprint is logged alongside the cloud's recorded fingerprint for debugging but is not pinned — the cloud record can go stale (e.g. after the SNOO is re-provisioned), and the local token is what authenticates the session. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
+| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + public-key pin (`certFp`). |
+| **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. Before the local token is sent, the device's TLS public key is checked against the cloud's `certFp` (a SHA-256 of the key, not of the whole cert), so the token never reaches an impostor on the LAN. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 | **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
 The local path is **dependency-free** (Python standard library only). The cloud

@@ -89,7 +89,7 @@ Response (one device, redacted):
   "localConnection":{
      "token":"<LOCAL_TOKEN — the local API key>",
      "tokenExpiry":1799999999,
-     "certFp":"<base64 sha256 of the device cert the cloud recorded>"
+     "certFp":"<base64 SHA-256 of the device cert's public key (SPKI)>"
   },
   "lastSSID":{"name":"…","updatedAt":"…"},
   "provisionedAt":"…",
@@ -108,8 +108,9 @@ Key facts learned:
   digits of `serialNumber` (see Layer 2).
 - `localConnection.tokenExpiry` is a unix epoch — the local token is long-lived
   but not forever (see [roadmap](roadmap.md)).
-- `localConnection.certFp` is the cloud's record of the device cert fingerprint,
-  and it is **unreliable** (see cert note below).
+- `localConnection.certFp` is a public-key pin: the base64 SHA-256 of the
+  device cert's DER `SubjectPublicKeyInfo`, not of the whole cert (see the
+  cert note below).
 
 Other cloud endpoints seen (not needed by the integration):
 `POST /us/me/v10/pubnub/authorize` (PubNub auth for the app's realtime), and
@@ -130,19 +131,28 @@ is stored and a DHCP change self-heals.
 
 ### TLS / the certificate finding
 
-The device serves a self-signed (HBI-CA) cert. We do **not** verify a CA and do
-**not** pin the fingerprint:
+The device serves only a leaf cert: CN `Snoo_<id>.local`, issued by
+`C=US, O=HBI, CN=HBI-CA`, with an ECDSA P-256 key. We don't have the HBI CA, so
+we don't verify a chain. We **pin the public key** against the cloud's `certFp`
+instead:
 
-- Observed: after the debug SNOO was re-provisioned onto the network, the device
-  served a **stable** fingerprint (`6EJA2K7pAO1a…`) while the cloud's freshly
-  fetched `certFp` still said `/QL9DK2zd112…`. Hard-pinning against the cloud
-  value rejected the real device and setup failed.
-- Conclusion: the `X-Auth-Token` — not the cert — authenticates the session. The
-  client logs both fingerprints once per connection for debugging but never
-  rejects on mismatch. (The SSL context is a bare
-  `SSLContext(PROTOCOL_TLS_CLIENT)` + `CERT_NONE`, deliberately not
-  `ssl.create_default_context()`, which does a blocking `load_default_certs`
-  that Home Assistant forbids on the event loop.)
+- `certFp` is the base64 SHA-256 of the cert's DER `SubjectPublicKeyInfo`. This
+  is the OkHttp / HPKP pin format. It is *not* the SHA-256 of the whole cert.
+- An earlier version hashed the whole cert. It got `6EJA2K7pAO1a…` where the
+  cloud said `/QL9DK2zd112…`, rejected the real device, and pinning was turned
+  off on the theory that the cloud record had gone stale. That theory was wrong.
+  Hashing the same device's SPKI gives exactly `/QL9DK2zd112…` (checked
+  2026-12-07).
+- The device appears to re-issue its cert with new validity dates while keeping
+  its key: the debug unit's cert had `notBefore` of that same day. A whole-cert
+  hash would break on every re-issue. A key hash doesn't.
+- The client checks the key on every connection, before it sends the
+  `X-Auth-Token`. A mismatch raises `SnooLocalPinError`, so the token never goes
+  to an impostor on the LAN. With no `certFp` the key is only logged. (The SSL
+  context is a bare `SSLContext(PROTOCOL_TLS_CLIENT)` + `CERT_NONE`, deliberately
+  not `ssl.create_default_context()`, which does a blocking `load_default_certs`
+  that Home Assistant forbids on the event loop. The pin check replaces CA
+  verification.)
 
 ### `GET /state` — Server-Sent-Events stream
 

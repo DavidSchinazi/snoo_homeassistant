@@ -7,6 +7,7 @@ Assistant installed.
 
 from __future__ import annotations
 
+import base64
 import json
 import socket
 
@@ -195,3 +196,80 @@ def test_empty_reply_is_a_response_error(caplog) -> None:  # noqa: ANN001
         device.start()
     assert exc.value.status == 0
     assert "(0 bytes): ''" in caplog.text
+
+
+# Two throwaway self-signed certs made with openssl for these tests: the same
+# P-256 key, re-issued with different validity dates and serials, the way the
+# SNOO re-issues its cert. Expected values come from openssl, not our parser:
+#   openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER | sha256
+TEST_CERT_A = base64.b64decode(
+    "MIIBhTCCASqgAwIBAgIUO2Rm0EsiAKYZzIbuoAU9en7pcKswCgYIKoZIzj0EAwIwGjEYMBYG"
+    "A1UEAwwPU25vb190ZXN0LmxvY2FsMB4XDTI2MTIwODAyNDIwMFoXDTM2MTIwNTAyNDIwMFow"
+    "GjEYMBYGA1UEAwwPU25vb190ZXN0LmxvY2FsMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+    "gHVwwxGmbMCMANnxtiFXsU4C96eH1M+/kHQmv/5fN7rkPphaP12F34n1RpXheCXN5gKcMJ8U"
+    "zt8awt0aWR+wh6NOMEwwHQYDVR0OBBYEFB/QaNqtH+xukNEVjguEEU0N2NzuMA8GA1UdEwEB"
+    "/wQFMAMBAf8wGgYDVR0RBBMwEYIPU25vb190ZXN0LmxvY2FsMAoGCCqGSM49BAMCA0kAMEYC"
+    "IQCApUztD/6J9an8LGfdWG111YrmX/sKF39twOpgWUPKeAIhANXdclPQdYtDDeBCltC7gzEp"
+    "iQZ9VRzDi4oQKVSIcMK1"
+)
+TEST_CERT_B = base64.b64decode(
+    "MIIBaDCCAQ6gAwIBAgIUFjBbhcxFXf2KCoYp0UW7rlUzMxgwCgYIKoZIzj0EAwIwGjEYMBYG"
+    "A1UEAwwPU25vb190ZXN0LmxvY2FsMB4XDTI2MTIwODAyNDIwMFoXDTI3MDEwNzAyNDIwMFow"
+    "GjEYMBYGA1UEAwwPU25vb190ZXN0LmxvY2FsMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+    "gHVwwxGmbMCMANnxtiFXsU4C96eH1M+/kHQmv/5fN7rkPphaP12F34n1RpXheCXN5gKcMJ8U"
+    "zt8awt0aWR+wh6MyMDAwHQYDVR0OBBYEFB/QaNqtH+xukNEVjguEEU0N2NzuMA8GA1UdEwEB"
+    "/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAKfclO0NDD+FG45iV4xJ2gVw0sn1SflT+Pja"
+    "HsAnbEgIAiATl1lhJKKQMN1+e8saqfAyDNQpVIYwxgNhKXVBOPCShA=="
+)
+TEST_SPKI_FP = "exn1xcpMGZk6TVkSO/SpNhmzBAwTGASlk89q0rIh3os="
+TEST_CERT_A_FULL_FP = "5kx7fpkonRS4y7ZTtAsG/OWjT9hZbUhzNoNkqEVNGCs="
+
+
+def test_spki_fingerprint_matches_openssl() -> None:
+    assert sl.spki_fingerprint_b64(TEST_CERT_A) == TEST_SPKI_FP
+    # The pin is over the key, not the whole cert...
+    assert sl.spki_fingerprint_b64(TEST_CERT_A) != TEST_CERT_A_FULL_FP
+    # ...so a re-issued cert with the same key still matches.
+    assert sl.spki_fingerprint_b64(TEST_CERT_B) == TEST_SPKI_FP
+
+
+@pytest.mark.parametrize(
+    "der", [b"", b"\x30", b"\x02\x01\x00", TEST_CERT_A[:60], TEST_CERT_A[:200]]
+)
+def test_spki_fingerprint_rejects_malformed(der: bytes) -> None:
+    with pytest.raises(ValueError):
+        sl.spki_fingerprint_b64(der)
+
+
+def test_pin_match_passes(caplog) -> None:  # noqa: ANN001
+    device = sl.SnooLocalDevice("1.2.3.4", "TOK", "Snoo_x.local", cert_fp=TEST_SPKI_FP)
+    with caplog.at_level("INFO"):
+        device._check_pin(TEST_CERT_B)
+    assert "matches the cloud pin" in caplog.text
+
+
+def test_pin_mismatch_raises() -> None:
+    device = sl.SnooLocalDevice(
+        "1.2.3.4", "TOK", "Snoo_x.local", cert_fp=TEST_CERT_A_FULL_FP
+    )
+    with pytest.raises(sl.SnooLocalPinError):
+        device._check_pin(TEST_CERT_A)
+
+
+def test_unparseable_cert_fails_the_pin() -> None:
+    device = sl.SnooLocalDevice("1.2.3.4", "TOK", "Snoo_x.local", cert_fp=TEST_SPKI_FP)
+    with pytest.raises(sl.SnooLocalPinError):
+        device._check_pin(b"garbage")
+
+
+def test_unparseable_cert_without_pin_is_allowed() -> None:
+    device = sl.SnooLocalDevice("1.2.3.4", "TOK", "Snoo_x.local")
+    device._check_pin(b"garbage")  # no pin to enforce: logged, not raised
+
+
+def test_no_pin_only_logs(caplog) -> None:  # noqa: ANN001
+    device = sl.SnooLocalDevice("1.2.3.4", "TOK", "Snoo_x.local")
+    with caplog.at_level("INFO"):
+        device._check_pin(TEST_CERT_A)
+    assert TEST_SPKI_FP in caplog.text
+    assert "not checked" in caplog.text

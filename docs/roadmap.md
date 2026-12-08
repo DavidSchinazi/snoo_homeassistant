@@ -58,12 +58,14 @@ existing entities.
 - Decided for now: **leave them** — renaming or remove-and-re-add changes entity
   IDs that the user's automations reference. Revisit only if asked.
 
-### Certificate pinning / trust-on-first-use
-Pinning is **disabled** — the cloud `certFp` drifts and the `X-Auth-Token`
-authenticates (see [reverse-engineering](reverse-engineering.md)).
-- **Open:** is optional pinning (e.g. TOFU on the first observed fingerprint)
-  worth adding for defence-in-depth, or does it just reintroduce the staleness
-  problem? Currently: not pinning, log both.
+### Certificate pinning
+- Decided: **pin the device's public key** against the cloud `certFp`. That
+  field is a SHA-256 of the key (SPKI), not of the whole cert. The earlier
+  "staleness" was us hashing the wrong thing (see
+  [reverse-engineering](reverse-engineering.md)).
+- **Open:** if the device ever generates a new key (factory reset?), the pin
+  fails until the cloud record catches up. A failed command re-fetches `certFp`
+  along with the token, but nobody has watched this happen yet.
 
 ### Channel visibility in logs
 Local success logs at **INFO**, cloud fallback at **WARNING**. On a box whose
