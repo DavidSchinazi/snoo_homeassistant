@@ -19,8 +19,8 @@ remains is mostly verification, lifecycle edge cases, and the upstreaming path.
   `set_sticky_white_noise` on/off went out as cloud commands and the switch
   state came back over MQTT in ~0.3 s each. Removing the rule and reloading
   brought the LAN channel back (public key matched the pin).
-- **Done (unit-tested, not yet live): switching channels while running.** The
-  test above showed the fallback was setup-only. Now:
+- **Done and verified live (2026-12-07): switching channels while running.**
+  The test above showed the fallback was setup-only. Now:
   - LAN → cloud: after `LAN_FAILURES_BEFORE_CLOUD` (3) consecutive stream
     attempts with no state event, the reader thread stops and the device
     moves to the cloud (WARNING `lost the LAN channel …`). A stream that
@@ -38,8 +38,23 @@ remains is mostly verification, lifecycle edge cases, and the upstreaming path.
     pops the device from `Snoo._mqtt_callbacks` / `_mqtt_tasks` and cancels
     the task. A `stop_subscribe(device)` belongs in python-snoo as part of
     upstreaming.
-- **Open:** verify both switches live, by blocking `:8443` while running and
-  unblocking it, and watching the timings.
+- Live run on the debug SNOO, LAN channel up and idle:
+  - `iptables -I INPUT -s <snoo> -p tcp --sport 8443 -j DROP` (replies
+    dropped, so it looks like a vanished device): the stream failed 61 s
+    after its last traffic (keepalive 30 + 3×10 s), the three reconnects
+    timed out 15 s apart, and the device was on the cloud 92 s after the
+    block. Cloud commands worked.
+  - Unblocked: the next probe, 5 min after the switch, moved it back to the
+    LAN, and commands went to `/command` again.
+  - A DROP on the Pi's own OUTPUT chain instead took ~2 min to fail the
+    stream: Linux treats a locally dropped keepalive probe as local
+    congestion and keeps retrying it. That comes from the test method, not
+    the code; test with INPUT.
+  - The dead stream fails with `[Errno 32] Broken pipe` from the TLS layer,
+    not `ETIMEDOUT`.
+- **Not seen live:** that the device's cloud MQTT subscription really closes
+  on the switch back. python-snoo logs through the root logger, which the
+  Pi filters. A unit test covers it.
 
 ### Handle local-token expiry
 `localConnection.tokenExpiry` is a unix epoch (seconds) — the local token is
