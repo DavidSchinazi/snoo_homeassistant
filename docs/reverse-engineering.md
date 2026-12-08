@@ -106,8 +106,12 @@ Key facts learned:
   returned device state.
 - **There is no `id` field.** The device's LAN name is derived from the first 4
   digits of `serialNumber` (see Layer 2).
-- `localConnection.tokenExpiry` is a unix epoch — the local token is long-lived
-  but not forever (see [roadmap](roadmap.md)).
+- `localConnection.tokenExpiry` is a unix epoch in seconds — the local token is
+  long-lived but not forever. One observed on 2026-12-07 was `1796774400`
+  (exactly 2026-12-09 00:00 UTC, about a day and a half out) and stayed the same
+  across several fetches that day. The response has no issue time, so the full
+  lifetime is unknown; the integration refreshes after half of the *remaining*
+  validity (see [roadmap](roadmap.md)).
 - `localConnection.certFp` is a public-key pin: the base64 SHA-256 of the
   device cert's DER `SubjectPublicKeyInfo`, not of the whole cert (see the
   cert note below).
@@ -208,7 +212,9 @@ Commands confirmed to work locally:
 | Level lock (hold) | add `"hold":"on"\|"off"` to `go_to_state` |
 | Sticky white noise | `{"command":"set_sticky_white_noise","sticky_white_noise":"on"\|"off"}` |
 
-Non-2xx responses carry a short text body (e.g. `Invalid token format`).
+Non-2xx responses carry a short text body (e.g. `Invalid token format`). The
+integration logs the whole raw reply, headers included, when a command is
+rejected.
 
 ## Try it yourself
 

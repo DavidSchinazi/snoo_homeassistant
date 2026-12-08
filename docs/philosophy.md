@@ -32,7 +32,8 @@ Only these files differ from core, and they hold 100% of the local logic:
   HTTPS API (cloud auth to mint the token + the local `/state`/`/command`).
 - `discovery.py` — resolve the device's LAN address from its mDNS name.
 - `coordinator.py` — core's `SnooCoordinator`, extended to stream the LAN
-  `/state` and to swap in a local command object.
+  `/state`, to swap in a local command object, and to keep the local token
+  fresh (scheduled refresh, plus a retry when a command fails).
 - `__init__.py` — core's setup, plus a best-effort fetch of each device's
   `localConnection` token.
 - `config_flow.py` — core's flow, plus a `zeroconf` discovery step.
@@ -42,9 +43,15 @@ Only these files differ from core, and they hold 100% of the local logic:
 Core's entities issue every command as
 `self.coordinator.snoo.<method>(device, …)`. The coordinator exploits this:
 
-- **Cloud device** → `coordinator.snoo` is the real `python_snoo.snoo.Snoo`.
+- **Cloud device** → `coordinator.snoo` is a thin `SnooCloudCommands` wrapper
+  that forwards to the real `python_snoo.snoo.Snoo` and logs failures.
 - **Local device** → `coordinator.snoo` is a `SnooLocalCommands` adapter with the
-  *same method signatures*, running the vendored LAN client in the executor.
+  *same method signatures*, running the vendored LAN client in the executor; a
+  failed command re-fetches the local token and is retried once.
+
+Core's entities wrap any command error in a generic "… failed" message and drop
+the cause, so the adapters are also where failures get logged — another reason
+the entity files never need to change.
 
 Both are interchangeable, so the entity files don't know or care which channel
 is in use. Likewise, the coordinator's data is always a

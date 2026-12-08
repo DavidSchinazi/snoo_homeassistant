@@ -6,7 +6,8 @@ over your LAN, via the bassinet's undocumented on-device HTTPS API — instead o
 round-tripping every command through Happiest Baby's cloud.
 
 The cloud is contacted at startup — to authenticate and read each device's
-local token. After that, state streaming and every command (start/stop,
+local token — and again only to refresh that token: ahead of its expiry, and
+when a local command fails. State streaming and every command (start/stop,
 soothing level, sticky white noise, …) go straight to the device on port 8443;
 no address or cloud token is stored between restarts.
 
@@ -26,7 +27,8 @@ use.
 > LAN when a device is reachable and fall back to the cloud when it isn't. It
 > imports cleanly against Home Assistant 2026.12.0 and passes a unit suite
 > (client SSE/command parsing, cloud-response parsing, on-device `/state`
-> parsing into the shared data type, and the local command adapter). Setup needs
+> parsing into the shared data type, the local and cloud command adapters, the
+> token-refresh retry, and the refresh schedule). Setup needs
 > no IP address: the device is found and re-resolved over mDNS. The local path
 > runs in a live Home Assistant against a real SNOO; the **cloud fallback is not
 > yet exercised end-to-end**. Goal: eventually upstream local support to
@@ -45,7 +47,7 @@ use.
 
 | Layer | When | What |
 |-------|------|------|
-| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + public-key pin (`certFp`). |
+| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup; then to refresh the local token | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + public-key pin (`certFp`). The token is re-read after half of its remaining validity (`tokenExpiry`; at most hourly) and whenever a LAN command fails, in which case the command is retried once with it. |
 | **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. Before the local token is sent, the device's TLS public key is checked against the cloud's `certFp` (a SHA-256 of the key, not of the whole cert), so the token never reaches an impostor on the LAN. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 | **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
@@ -124,7 +126,9 @@ python3 -m pytest tests/test_client.py
 `tests/test_coordinator.py` imports Home Assistant and `python-snoo`, so it
 needs Home Assistant installed (ideally the version your Pi runs); it checks
 that the device's `/state` payload parses into the shared `SnooData` the entity
-platforms read, and that the local command adapter maps each command correctly.
+platforms read, that the local and cloud command adapters map each command
+correctly and log failures, that a failed local command retries once with a
+re-fetched token, and the token-refresh schedule.
 The full suite has been run against **Home Assistant 2026.12.0** on Python 3.14.
 While the
 `pytest-homeassistant-custom-component` harness hasn't caught up to that HA
@@ -134,13 +138,42 @@ version, disable its (incompatible) plugin autoload when running everything:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
 ```
 
+## Troubleshooting & debug logging
+
+Home Assistant shows a failed command only as e.g. "Starting Start failed"; the
+cause is in the log. Failures, token-refresh retries and the cloud fallback log
+at WARNING, so they show up with the default logger. For everything else —
+which channel each device uses, every LAN request and response, and each token
+refresh — raise the integration's loggers in `configuration.yaml`:
+
+```yaml
+logger:
+  logs:
+    custom_components.snoo_local: debug
+    python_snoo: debug     # the cloud channel
+```
+
+What to look for:
+
+- **A rejected LAN command** logs the device's full raw reply, headers and body.
+- **Tokens are never logged**, only fingerprints such as
+  `...a1b2 (sha256:3f9c07de, len 80)`: the last four characters, a SHA-256
+  prefix and the length. That is enough to tell whether a token changed.
+- **A failed LAN command is retried once** after re-fetching the local token.
+  The retry logs the old and new token fingerprints and whether the token
+  `changed` or stayed `UNCHANGED`, then `retry succeeded` or `retry failed too`.
+  An `UNCHANGED` success means the first failure was transient, not the token.
+- **The scheduled token refresh** logs `next local token refresh in … h` and,
+  when it runs, the old and new tokens with their expiries.
+
 ## Repository layout
 
 ```
 custom_components/snoo_local/
   __init__.py       setup/unload of a config entry; LAN-or-cloud per device
   config_flow.py    account sign-in (stores username/password) + reauth + zeroconf
-  coordinator.py    push coordinator: LAN SSE reader thread or cloud, + local command adapter
+  coordinator.py    push coordinator: LAN SSE reader thread or cloud; local/cloud command
+                    adapters (failure logging, retry); scheduled local-token refresh
   discovery.py      resolve a device's LAN address from its mDNS name
   snoo_local.py     vendored, dependency-free local SNOO client (cloud auth + local API)
   const.py          domain

@@ -8,12 +8,14 @@ workflow on a Dockerised Home Assistant work.
 
 Two layers:
 
-* Cloud (one-time): :func:`cognito_login` / :func:`cognito_refresh` authenticate
+* Cloud (token minting): :func:`cognito_login` / :func:`cognito_refresh` authenticate
   against Happiest Baby's Amazon Cognito pool, and :func:`fetch_devices` reads
   the account's devices to obtain, per SNOO, the ``localConnection`` block that
   holds the long-lived local ``token`` and the device's public-key pin
-  (``certFp``). This is the *only* time the cloud is contacted; the token it
-  returns is what unlocks the on-device API below.
+  (``certFp``). This is the only reason the cloud is contacted (at setup, and
+  again by the HA layer to refresh the token before it expires or after a
+  failed command); the token it returns is what unlocks the on-device API
+  below.
 
 * Local (every command / state read): :class:`SnooLocalDevice` talks to the
   SNOO's on-device HTTPS server on port 8443 over the LAN. ``GET /state`` is a
