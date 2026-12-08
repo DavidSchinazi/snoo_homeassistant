@@ -19,12 +19,16 @@ Only the **local** channel has been exercised live. The cloud fallback
   WARNING, and still controls the device via the cloud.
 
 ### Handle local-token expiry
-`localConnection.tokenExpiry` is a unix epoch — the local token is long-lived
-but finite. Today the token is re-fetched from the cloud only at setup (restart).
-- **Open:** what happens when the token expires on a long-running instance? The
-  LAN auth will start failing; we should re-fetch from the cloud (we already
-  hold the cloud client) and/or trigger reauth, rather than silently falling
-  back to cloud forever. Not yet designed.
+`localConnection.tokenExpiry` is a unix epoch (seconds) — the local token is
+long-lived but finite. One seen on 2026-12-07 expired at exactly midnight UTC
+(`1796774400`); the cloud gives no issue time, so the real lifetime is unknown.
+- **Done:** the coordinator re-fetches the token from the cloud after half of
+  its *remaining* validity (at most hourly; every 12 h with no usable expiry),
+  and a failed LAN command re-fetches it and retries once. Both log the old and
+  new token fingerprints and expiries, and whether the token changed.
+- **Open:** learn the cloud's actual rotation pattern from those logs, and
+  decide whether a token that keeps failing should trigger reauth or the cloud
+  fallback rather than hourly re-fetches.
 
 ### Upstreaming path (the whole point)
 Goal: contribute local support to the official integration.

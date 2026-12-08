@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -22,7 +23,8 @@ from python_snoo.exceptions import SnooCommandException
 from python_snoo.snoo import Snoo
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import logging
 
@@ -40,6 +42,45 @@ _LOGGER = logging.getLogger(__name__)
 
 # Delay before reconnecting after the local stream drops or errors.
 RECONNECT_DELAY = 5.0
+
+# The local token is re-fetched from the cloud ahead of its expiry, after half
+# of its remaining validity, but never more often than this (so a token close
+# to, or past, its expiry is re-fetched at most hourly).
+MIN_TOKEN_REFRESH_INTERVAL = 3600.0
+# Used when the cloud gives no usable expiry.
+DEFAULT_TOKEN_REFRESH_INTERVAL = 12 * 3600.0
+
+
+def parse_token_expiry(expiry: str | int | None) -> float | None:
+    """Return a ``localConnection.tokenExpiry`` as unix seconds, or ``None``.
+
+    The cloud sends whole seconds (e.g. ``1796774400``); a value that looks
+    like milliseconds is scaled down, to be safe.
+    """
+    try:
+        value = float(expiry)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if value > 1e12:
+        value /= 1000
+    return value
+
+
+def token_refresh_delay(expiry: str | int | None, now: float) -> float:
+    """Seconds until the next local-token pre-fetch: half the remaining validity.
+
+    Bounded below by :data:`MIN_TOKEN_REFRESH_INTERVAL`, which also covers an
+    expiry already in the past. The cloud only tells us when the token
+    expires, not when it was issued, so "half its validity" is measured from
+    now; each refresh halves what is left until the cloud hands out a new
+    token, whose later expiry stretches the interval out again.
+    """
+    expires_at = parse_token_expiry(expiry)
+    if expires_at is None:
+        return DEFAULT_TOKEN_REFRESH_INTERVAL
+    return max(MIN_TOKEN_REFRESH_INTERVAL, (expires_at - now) / 2)
 
 
 def _describe(call: Any) -> str:
@@ -232,11 +273,11 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         entry: SnooConfigEntry,
         device: SnooDevice,
         snoo: Snoo,
-        local: tuple[str, str] | None = None,
+        local: tuple[str, str, str] | None = None,
     ) -> None:
         """Set up Snoo Coordinator.
 
-        ``local`` is ``(token, cert_fp)`` from the device's cloud
+        ``local`` is ``(token, cert_fp, token_expiry)`` from the device's cloud
         ``localConnection`` block when the SNOO can be driven over the LAN, or
         ``None`` to use the cloud. ``snoo`` is the shared cloud client, kept for
         the cloud channel and for disconnecting on unload even when this device
@@ -258,8 +299,11 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         mdns_id = device.serialNumber[:4]
         self.instance_name = f"Snoo_{mdns_id}"
         self._local_client: SnooLocalDevice | None = None
+        self._token_expiry = ""
+        self._token_refresh_unsub: CALLBACK_TYPE | None = None
+        self._token_lock = asyncio.Lock()
         if local is not None:
-            token, cert_fp = local
+            token, cert_fp, self._token_expiry = local
             _LOGGER.debug(
                 "SNOO %s local token %s",
                 self.instance_name,
@@ -291,6 +335,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                     "SNOO %s connected over the LAN (local channel)",
                     self.instance_name,
                 )
+                self._schedule_token_refresh()
                 return
         await self._setup_cloud()
 
@@ -325,33 +370,80 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
     async def _async_refetch_local_token(self) -> None:
         """Re-read this SNOO's local token from the cloud into the LAN client.
 
+        Used both by the scheduled pre-fetch and by a failed command's retry.
         Uses the cloud client's current IdToken (python-snoo keeps it
         refreshed). The reader thread picks the new token up on its next
-        reconnect, since it reads ``client.token`` per connection.
+        reconnect, since it reads ``client.token`` per connection. On success
+        the next pre-fetch is rescheduled from the new expiry.
         """
         assert self._local_client is not None
-        tokens = self.cloud.tokens
-        if tokens is None:
-            raise SnooLocalError("no cloud tokens to fetch the local token with")
-        devices = await self.hass.async_add_executor_job(
-            fetch_devices, tokens.aws_id
-        )
-        for device in devices:
-            if device.serial == self.device_unique_id:
-                _LOGGER.info(
-                    "SNOO %s re-fetched local token %s (expiry %s, cert %s)",
-                    self.instance_name,
-                    token_fingerprint(device.local_token),
-                    device.token_expiry or "<none>",
-                    device.cert_fp or "<none>",
+        async with self._token_lock:
+            tokens = self.cloud.tokens
+            if tokens is None:
+                raise SnooLocalError("no cloud tokens to fetch the local token with")
+            devices = await self.hass.async_add_executor_job(
+                fetch_devices, tokens.aws_id
+            )
+            for device in devices:
+                if device.serial == self.device_unique_id:
+                    break
+            else:
+                raise SnooLocalError(
+                    f"{self.instance_name} has no local token in the account's "
+                    "device list"
                 )
-                self._local_client.token = device.local_token
-                if device.cert_fp:
-                    self._local_client.cert_fp = device.cert_fp
-                return
-        raise SnooLocalError(
-            f"{self.instance_name} has no local token in the account's device list"
+            old = self._local_client.token
+            _LOGGER.info(
+                "SNOO %s re-fetched local token: old %s (expiry %s), new %s "
+                "(expiry %s), %s; cert %s",
+                self.instance_name,
+                token_fingerprint(old),
+                self._token_expiry or "<none>",
+                token_fingerprint(device.local_token),
+                device.token_expiry or "<none>",
+                "changed" if device.local_token != old else "UNCHANGED",
+                device.cert_fp or "<none>",
+            )
+            self._local_client.token = device.local_token
+            self._token_expiry = device.token_expiry
+            if device.cert_fp:
+                self._local_client.cert_fp = device.cert_fp
+        self._schedule_token_refresh()
+
+    def _schedule_token_refresh(self, delay: float | None = None) -> None:
+        """(Re)arm the local-token pre-fetch timer."""
+        if self._token_refresh_unsub is not None:
+            self._token_refresh_unsub()
+            self._token_refresh_unsub = None
+        if self._stop.is_set():
+            return
+        if delay is None:
+            delay = token_refresh_delay(self._token_expiry, time.time())
+        _LOGGER.info(
+            "SNOO %s next local token refresh in %.1f h (token expiry %s)",
+            self.instance_name,
+            delay / 3600,
+            self._token_expiry or "<none>",
         )
+        self._token_refresh_unsub = async_call_later(
+            self.hass, delay, self._async_token_refresh_due
+        )
+
+    async def _async_token_refresh_due(self, _now: Any) -> None:
+        """Timer callback: pre-fetch the local token before it expires."""
+        self._token_refresh_unsub = None
+        try:
+            await self._async_refetch_local_token()
+        except Exception as err:  # noqa: BLE001 - try again later
+            _LOGGER.warning(
+                "SNOO %s scheduled local token refresh failed: %s: %s; "
+                "retrying in %.1f h",
+                self.instance_name,
+                type(err).__name__,
+                err,
+                MIN_TOKEN_REFRESH_INTERVAL / 3600,
+            )
+            self._schedule_token_refresh(MIN_TOKEN_REFRESH_INTERVAL)
 
     async def _async_resolve_host(self) -> None:
         """Resolve the mDNS instance name and point the client at the result."""
@@ -404,6 +496,9 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
     async def async_shutdown(self) -> None:
         """Stop the LAN reader (if any), then tear the coordinator down."""
         self._stop.set()
+        if self._token_refresh_unsub is not None:
+            self._token_refresh_unsub()
+            self._token_refresh_unsub = None
         if self._thread is not None:
             await self.hass.async_add_executor_job(self._thread.join, 5.0)
         await super().async_shutdown()

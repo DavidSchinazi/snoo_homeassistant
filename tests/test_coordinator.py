@@ -27,8 +27,12 @@ from python_snoo.containers import SnooData, SnooLevels  # noqa: E402
 from python_snoo.exceptions import SnooCommandException  # noqa: E402
 
 from custom_components.snoo_local.coordinator import (  # noqa: E402
+    DEFAULT_TOKEN_REFRESH_INTERVAL,
+    MIN_TOKEN_REFRESH_INTERVAL,
     SnooCloudCommands,
     SnooLocalCommands,
+    parse_token_expiry,
+    token_refresh_delay,
 )
 from custom_components.snoo_local.snoo_local import SnooLocalError  # noqa: E402
 
@@ -314,3 +318,29 @@ def test_failure_log_names_partial_command(caplog) -> None:  # noqa: ANN001
     with pytest.raises(SnooCommandException):
         asyncio.run(adapter.set_level(None, SnooLevels.level2))
     assert "send_command('go_to_state', state='LEVEL2', hold='off')" in caplog.text
+
+
+NOW = 1796690000.0  # 2026-12-08T02:33:20Z
+REAL_EXPIRY = "1796774400"  # 2026-12-09T00:00:00Z, as the cloud sent it
+
+
+def test_refresh_after_half_the_remaining_validity() -> None:
+    # ~23.4 h left -> refresh in ~11.7 h.
+    assert token_refresh_delay(REAL_EXPIRY, NOW) == (1796774400 - NOW) / 2
+
+
+def test_refresh_never_more_than_hourly() -> None:
+    # 90 min left would give 45 min; clamped up to an hour.
+    assert token_refresh_delay(str(int(NOW + 5400)), NOW) == MIN_TOKEN_REFRESH_INTERVAL
+    # Already expired.
+    assert token_refresh_delay(str(int(NOW - 60)), NOW) == MIN_TOKEN_REFRESH_INTERVAL
+
+
+@pytest.mark.parametrize("expiry", ["", None, "soon", "0", "-5"])
+def test_refresh_without_usable_expiry_uses_default(expiry) -> None:  # noqa: ANN001
+    assert token_refresh_delay(expiry, NOW) == DEFAULT_TOKEN_REFRESH_INTERVAL
+
+
+def test_expiry_in_milliseconds_is_scaled() -> None:
+    assert parse_token_expiry("1796774400000") == 1796774400.0
+    assert parse_token_expiry(1796774400) == 1796774400.0

@@ -36,8 +36,8 @@ PLATFORMS: list[Platform] = [
 
 async def _async_local_tokens(
     hass: HomeAssistant, id_token: str
-) -> dict[str, tuple[str, str]]:
-    """Return ``{serial: (local_token, cert_fp)}`` for the account's SNOOs.
+) -> dict[str, tuple[str, str, str]]:
+    """Return ``{serial: (local_token, cert_fp, token_expiry)}`` per SNOO.
 
     Best effort: any failure returns an empty mapping, so every device falls
     back to the cloud. Uses the same Cognito IdToken and devices endpoint the
@@ -58,7 +58,10 @@ async def _async_local_tokens(
             token_fingerprint(device.local_token),
             device.token_expiry or "<none>",
         )
-    return {device.serial: (device.local_token, device.cert_fp) for device in devices}
+    return {
+        device.serial: (device.local_token, device.cert_fp, device.token_expiry)
+        for device in devices
+    }
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SnooConfigEntry) -> None:
