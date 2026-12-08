@@ -11,11 +11,6 @@ remains is mostly verification, lifecycle edge cases, and the upstreaming path.
 
 ## TODO
 
-### Confirm the cloud subscription closes on the switch back
-When a device on the cloud returns to the LAN, the coordinator stops its
-python-snoo MQTT subscription. A unit test covers this, but nobody has seen it
-happen live: python-snoo logs through the root logger, which the Pi filters.
-
 ### Local-token rotation
 `localConnection.tokenExpiry` is a unix epoch (seconds) — the local token is
 long-lived but finite. One seen on 2026-12-07 expired at exactly midnight UTC
