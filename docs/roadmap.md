@@ -49,24 +49,15 @@ for HA 2026.12.0 yet.
 
 ## Open questions / not yet decided
 
-### Cosmetic: the `_3` entity-id suffix
-The live entities are `…harrison_s_snoo_3_*` because the old hand-written
-entities held the base slugs (now deleted). Freeing the slugs doesn't auto-rename
-existing entities.
-- Decided for now: **leave them** — renaming or remove-and-re-add changes entity
-  IDs that the user's automations reference. Revisit only if asked.
-
-### Certificate pinning
-- Decided: **pin the device's public key** against the cloud `certFp`. That
-  field is a SHA-256 of the key (SPKI), not of the whole cert. The earlier
-  "staleness" was us hashing the wrong thing (see
-  [reverse-engineering](reverse-engineering.md)).
-- **Open:** if the device ever generates a new key (factory reset?), the pin
-  fails until the cloud record catches up. A failed command re-fetches `certFp`
-  along with the token, but nobody has watched this happen yet.
+### Device key change
+The public-key pin (see [reverse-engineering](reverse-engineering.md)) fails if
+the device ever generates a new key (factory reset?), until the cloud's
+`certFp` catches up. A failed command re-fetches `certFp` along with the token,
+but nobody has watched this happen yet.
 
 ### Channel visibility in logs
-Local success logs at **INFO**, cloud fallback at **WARNING**. On a box whose
+Local success logs at **INFO**; the cloud fallback and switches between
+channels log at **WARNING**. On a box whose
 logger is at WARNING (the Pi), a healthy local connection is invisible.
 Command failures, retries, failed token refreshes and public-key pin
 mismatches log at WARNING. The README's troubleshooting section documents
