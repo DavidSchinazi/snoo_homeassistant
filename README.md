@@ -13,7 +13,10 @@ no address or cloud token is stored between restarts.
 
 If a SNOO can't be reached on the LAN, that device falls back to being driven
 through the Happiest Baby cloud instead, so the integration keeps working while
-the device is offline locally. The logs say, per device, which channel is in
+the device is offline locally. This is decided at setup and again while
+running: a device that drops off the LAN moves to the cloud after a few failed
+reconnects, and a device on the cloud is retried on the LAN every five minutes
+and moves back once it answers. The logs say, per device, which channel is in
 use.
 
 > Status: **early, under active development.** The vendored local client
@@ -28,7 +31,8 @@ use.
 > imports cleanly against Home Assistant 2026.12.0 and passes a unit suite
 > (client SSE/command parsing, cloud-response parsing, on-device `/state`
 > parsing into the shared data type, the local and cloud command adapters, the
-> token-refresh retry, and the refresh schedule). Setup needs
+> token-refresh retry, the refresh schedule, and switching channels at
+runtime). Setup needs
 > no IP address: the device is found and re-resolved over mDNS. The local path
 > runs in a live Home Assistant against a real SNOO; the **cloud fallback is not
 > yet exercised end-to-end**. Goal: eventually upstream local support to
@@ -170,6 +174,11 @@ What to look for:
   `local TLS public key … (matches the cloud pin)`. A mismatch logs at WARNING
   with both values (`does not match the cloud pin …; refusing to send the
   token`), and the command or state stream fails with `SnooLocalPinError`.
+- **Channel switches** log at WARNING in both directions: `lost the LAN
+  channel (N reconnects failed, last error: …); switching to the cloud
+  channel`, and later `reachable on the LAN again …; switched back to the local
+  channel`. Each failed LAN reconnect, and each LAN probe while on the cloud,
+  logs at DEBUG.
 - **The scheduled token refresh** logs `next local token refresh in … h` and,
   when it runs, the old and new tokens with their expiries.
 

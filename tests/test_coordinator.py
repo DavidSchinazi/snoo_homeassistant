@@ -344,3 +344,209 @@ def test_refresh_without_usable_expiry_uses_default(expiry) -> None:  # noqa: AN
 def test_expiry_in_milliseconds_is_scaled() -> None:
     assert parse_token_expiry("1796774400000") == 1796774400.0
     assert parse_token_expiry(1796774400) == 1796774400.0
+
+
+# -- Switching channels at runtime ------------------------------------------
+
+import threading  # noqa: E402
+
+from custom_components.snoo_local import coordinator as coord_mod  # noqa: E402
+from custom_components.snoo_local.coordinator import (  # noqa: E402
+    LAN_FAILURES_BEFORE_CLOUD,
+    SnooCoordinator,
+)
+
+
+class _InlineLoop:
+    """Runs call_soon_threadsafe callbacks immediately, on the calling thread."""
+
+    def call_soon_threadsafe(self, func, *args):  # noqa: ANN001, ANN002
+        func(*args)
+
+
+class _ScriptedClient:
+    """A LAN client whose successive stream_state calls follow a script.
+
+    Each entry is an exception to raise on connect, or a list of state dicts
+    to yield before the stream ends.
+    """
+
+    host = "10.0.0.5"
+    token = "local-secret-token-wxyz"
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.state = REAL_LOCAL_STATE
+
+    def stream_state(self, should_stop=None):  # noqa: ANN001
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        yield from step
+
+    def get_state(self):
+        if isinstance(self.state, BaseException):
+            raise self.state
+        return self.state
+
+
+class _FakeTask:
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def _bare_coordinator(client: _ScriptedClient) -> SnooCoordinator:
+    """A coordinator with just what the switching logic touches (no hass)."""
+    coordinator = SnooCoordinator.__new__(SnooCoordinator)
+    coordinator.hass = type(
+        "H",
+        (),
+        {"loop": _InlineLoop(), "async_add_executor_job": _FakeHass.async_add_executor_job},
+    )()
+    coordinator.instance_name = "Snoo_3286"
+    coordinator.device = _FakeDevice()
+    coordinator.device_unique_id = _FakeDevice.serialNumber
+    coordinator._local_client = client
+    coordinator._stop = threading.Event()
+    coordinator._thread = None
+    coordinator._lan_probe_unsub = None
+    coordinator.updates = []
+    coordinator.errors = []
+    coordinator.switches = []
+    coordinator.async_set_updated_data = coordinator.updates.append
+    coordinator.async_set_update_error = coordinator.errors.append
+    coordinator._request_cloud_switch = lambda n, err: coordinator.switches.append(
+        (n, err)
+    )
+    coordinator._resolve_host_blocking = lambda: None
+    return coordinator
+
+
+@pytest.fixture(autouse=True)
+def _no_reconnect_delay(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(coord_mod, "RECONNECT_DELAY", 0)
+
+
+def test_reader_switches_to_cloud_after_repeated_failures() -> None:
+    refused = ConnectionRefusedError(111, "Connection refused")
+    client = _ScriptedClient([refused] * LAN_FAILURES_BEFORE_CLOUD)
+    coordinator = _bare_coordinator(client)
+    coordinator._run_stream()  # returns by itself once it gives up
+    assert coordinator.switches == [(LAN_FAILURES_BEFORE_CLOUD, refused)]
+    assert len(coordinator.errors) == LAN_FAILURES_BEFORE_CLOUD
+    assert client.script == []
+
+
+def test_a_stream_with_events_resets_the_failure_count() -> None:
+    err = SnooLocalError("TLS handshake failed")
+    n = LAN_FAILURES_BEFORE_CLOUD
+    # n-1 failures, a working stream that later drops, then n more failures.
+    client = _ScriptedClient(
+        [err] * (n - 1) + [[REAL_LOCAL_STATE, REAL_LOCAL_STATE]] + [err] * n
+    )
+    coordinator = _bare_coordinator(client)
+    coordinator._run_stream()
+    assert coordinator.switches == [(n, err)]
+    assert len(coordinator.updates) == 2
+    assert client.script == []
+
+
+def test_a_stream_that_ends_without_state_counts_as_failed() -> None:
+    # E.g. the device answers but rejects the token: no data events.
+    client = _ScriptedClient([[]] * LAN_FAILURES_BEFORE_CLOUD)
+    coordinator = _bare_coordinator(client)
+    coordinator._run_stream()
+    assert coordinator.switches == [(LAN_FAILURES_BEFORE_CLOUD, None)]
+
+
+def test_reader_stopped_for_unload_does_not_switch() -> None:
+    client = _ScriptedClient([OSError("down")] * 10)
+    coordinator = _bare_coordinator(client)
+    coordinator._stop.set()
+    coordinator._run_stream()
+    assert coordinator.switches == []
+
+
+def _recording(coordinator: SnooCoordinator) -> list[str]:
+    calls: list[str] = []
+
+    async def setup_cloud() -> None:
+        calls.append("setup_cloud")
+
+    async def resolve() -> None:
+        calls.append("resolve")
+
+    coordinator._setup_cloud = setup_cloud
+    coordinator._async_resolve_host = resolve
+    coordinator._schedule_lan_probe = lambda: calls.append("schedule_probe")
+    coordinator._start_local = lambda: calls.append("start_local")
+    return calls
+
+
+def test_switch_to_cloud_sets_up_cloud_and_probes(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+    err = ConnectionRefusedError(111, "Connection refused")
+    asyncio.run(coordinator._async_switch_to_cloud(3, err))
+    assert calls == ["setup_cloud", "schedule_probe"]
+    assert "lost the LAN channel (3 reconnects failed" in caplog.text
+    assert "switching to the cloud channel" in caplog.text
+
+
+def test_switch_to_cloud_still_probes_if_cloud_fails(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+
+    async def broken() -> None:
+        raise TimeoutError("mqtt")
+
+    coordinator._setup_cloud = broken
+    asyncio.run(coordinator._async_switch_to_cloud(3, None))
+    assert calls == ["schedule_probe"]
+    assert "cloud channel setup failed too" in caplog.text
+
+
+def test_switch_to_cloud_after_unload_does_nothing() -> None:
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+    coordinator._stop.set()
+    asyncio.run(coordinator._async_switch_to_cloud(3, None))
+    assert calls == []
+
+
+def _on_cloud(coordinator: SnooCoordinator) -> _FakeTask:
+    task = _FakeTask()
+    cloud = _FakeCloud()
+    cloud._mqtt_tasks = {_FakeDevice.serialNumber: task}
+    cloud._mqtt_callbacks = {_FakeDevice.serialNumber: ("device", "callback")}
+    coordinator.cloud = cloud
+    return task
+
+
+def test_probe_switches_back_to_lan(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+    task = _on_cloud(coordinator)
+    asyncio.run(coordinator._async_lan_probe_due(None))
+    assert calls == ["resolve", "start_local"]
+    # The cloud subscription is gone and python-snoo will not resubscribe it.
+    assert task.cancelled
+    assert coordinator.cloud._mqtt_tasks == {}
+    assert coordinator.cloud._mqtt_callbacks == {}
+    assert len(coordinator.updates) == 1
+    assert "reachable on the LAN again" in caplog.text
+
+
+def test_probe_failure_stays_on_cloud() -> None:
+    client = _ScriptedClient([])
+    client.state = OSError("No route to host")
+    coordinator = _bare_coordinator(client)
+    calls = _recording(coordinator)
+    task = _on_cloud(coordinator)
+    asyncio.run(coordinator._async_lan_probe_due(None))
+    assert calls == ["resolve", "schedule_probe"]
+    assert not task.cancelled
+    assert coordinator.updates == []

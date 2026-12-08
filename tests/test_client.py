@@ -31,6 +31,10 @@ class FakeSocket:
     def __init__(self, chunks: list[bytes]) -> None:
         self._chunks = list(chunks)
         self.sent = b""
+        self.options: dict[tuple[int, int], int] = {}
+
+    def setsockopt(self, level: int, option: int, value: int) -> None:
+        self.options[(level, option)] = value
 
     def sendall(self, data: bytes) -> None:
         self.sent += data
@@ -67,6 +71,24 @@ def test_get_state_parses_sse_event() -> None:
     assert b"GET /state HTTP/1.1" in fake.sent
     assert b"X-Auth-Token: TOK" in fake.sent
     assert b"Accept: text/event-stream" in fake.sent
+
+
+def test_stream_enables_tcp_keepalive() -> None:
+    # An idle SNOO sends nothing, so keepalive is what notices a dead peer.
+    device, fake = _device_with([_sse(SAMPLE_STATE), b""])
+    device.get_state()
+    assert fake.options[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)] == 1
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        assert fake.options[(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL)] == (
+            sl.KEEPALIVE_INTERVAL
+        )
+
+
+def test_keepalive_on_a_real_socket() -> None:
+    # The options must be accepted by this platform's kernel.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sl.enable_keepalive(sock)
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
 
 
 def test_stream_state_yields_multiple_events() -> None:

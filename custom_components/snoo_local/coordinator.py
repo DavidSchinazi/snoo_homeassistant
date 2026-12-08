@@ -3,7 +3,10 @@
 Each SNOO is driven over whichever channel is reachable. When the bassinet can
 be found on the local network the coordinator streams its on-device ``/state``
 endpoint and sends commands straight to it on the LAN; otherwise it falls back
-to the cloud (``python-snoo`` over MQTT). Either way the coordinator's data is a
+to the cloud (``python-snoo`` over MQTT). The choice is revisited while running:
+a LAN channel that keeps failing to reconnect switches to the cloud, and a
+device on the cloud is probed on the LAN periodically and switches back once it
+answers. Either way the coordinator's data is a
 :class:`SnooData` and commands go through an object with ``python-snoo``'s
 command interface, so the entity platforms need no knowledge of which channel is
 in use.
@@ -23,7 +26,7 @@ from python_snoo.exceptions import SnooCommandException
 from python_snoo.snoo import Snoo
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import logging
@@ -42,6 +45,16 @@ _LOGGER = logging.getLogger(__name__)
 
 # Delay before reconnecting after the local stream drops or errors.
 RECONNECT_DELAY = 5.0
+
+# Consecutive LAN stream attempts that end without a single state event before
+# the device switches to the cloud. A healthy connection yields the current
+# state at once, so an attempt with no event is a failed one. With the 10 s
+# connect timeout and RECONNECT_DELAY this is well under a minute of retrying.
+LAN_FAILURES_BEFORE_CLOUD = 3
+
+# While a device that has local credentials is on the cloud, how often to try
+# the LAN again.
+LAN_PROBE_INTERVAL = 300.0
 
 # The local token is re-fetched from the cloud ahead of its expiry, after half
 # of its remaining validity, but never more often than this (so a token close
@@ -317,27 +330,40 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             )
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._lan_probe_unsub: CALLBACK_TYPE | None = None
 
     async def setup(self) -> None:
         """Bring up the LAN channel if possible, else the cloud channel."""
-        if self._local_client is not None:
-            try:
-                await self._setup_local()
-            except Exception as err:  # noqa: BLE001 - any LAN failure falls back
-                _LOGGER.warning(
-                    "SNOO %s not reachable on the LAN (%s); falling back to the "
-                    "cloud channel",
-                    self.instance_name,
-                    err,
-                )
-            else:
-                _LOGGER.info(
-                    "SNOO %s connected over the LAN (local channel)",
-                    self.instance_name,
-                )
-                self._schedule_token_refresh()
-                return
-        await self._setup_cloud()
+        if self._local_client is None:
+            await self._setup_cloud()
+            return
+        # Keep the local token fresh whichever channel is in use, so a device
+        # on the cloud can come back to the LAN with a valid token.
+        self._schedule_token_refresh()
+        try:
+            await self._setup_local()
+        except Exception as err:  # noqa: BLE001 - any LAN failure falls back
+            _LOGGER.warning(
+                "SNOO %s not reachable on the LAN (%s); falling back to the "
+                "cloud channel",
+                self.instance_name,
+                err,
+            )
+        else:
+            _LOGGER.info(
+                "SNOO %s connected over the LAN (local channel)",
+                self.instance_name,
+            )
+            return
+        try:
+            await self._setup_cloud()
+        except BaseException:
+            # Setup fails as a whole; don't leave the refresh timer behind.
+            if self._token_refresh_unsub is not None:
+                self._token_refresh_unsub()
+                self._token_refresh_unsub = None
+            raise
+        self._schedule_lan_probe()
 
     async def _setup_cloud(self) -> None:
         """Subscribe over the cloud (``python-snoo`` over MQTT)."""
@@ -350,12 +376,31 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             "SNOO %s using the cloud channel", self.instance_name
         )
 
+    def _stop_cloud_subscription(self) -> None:
+        """Stop this device's cloud MQTT subscription, leaving the client up.
+
+        python-snoo 0.8.3 has no per-device unsubscribe. ``start_subscribe``
+        keeps the task in ``_mqtt_tasks`` and the callback in
+        ``_mqtt_callbacks``, which its token reauthorization re-subscribes
+        from, so drop the callback first and then cancel the task.
+        """
+        serial = self.device.serialNumber
+        getattr(self.cloud, "_mqtt_callbacks", {}).pop(serial, None)
+        task = getattr(self.cloud, "_mqtt_tasks", {}).pop(serial, None)
+        if task is not None:
+            task.cancel()
+
     async def _setup_local(self) -> None:
         """Resolve the device over mDNS, seed state, and start the LAN reader."""
         assert self._local_client is not None
         await self._async_resolve_host()
         raw = await self.hass.async_add_executor_job(self._local_client.get_state)
         self.async_set_updated_data(SnooData.from_dict(raw))
+        self._start_local()
+
+    def _start_local(self) -> None:
+        """Send commands over the LAN and start the reader thread."""
+        assert self._local_client is not None
         # Commands now go to the device directly instead of through the cloud.
         self.snoo = SnooLocalCommands(
             self.hass, self._local_client, self._async_refetch_local_token
@@ -366,6 +411,86 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             daemon=True,
         )
         self._thread.start()
+
+    @callback
+    def _request_cloud_switch(self, failures: int, err: BaseException | None) -> None:
+        """Called on the loop by the reader thread when it gives up on the LAN."""
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self._async_switch_to_cloud(failures, err),
+            f"snoo_local switch {self.instance_name} to cloud",
+        )
+
+    async def _async_switch_to_cloud(
+        self, failures: int, err: BaseException | None
+    ) -> None:
+        """Move a device whose LAN channel stopped working onto the cloud."""
+        if self._stop.is_set():
+            return
+        _LOGGER.warning(
+            "SNOO %s lost the LAN channel (%d reconnects failed, last error: "
+            "%s); switching to the cloud channel",
+            self.instance_name,
+            failures,
+            f"{type(err).__name__}: {err}" if err else "no state received",
+        )
+        # The reader thread has already returned.
+        self._thread = None
+        try:
+            await self._setup_cloud()
+        except Exception as cloud_err:  # noqa: BLE001 - keep probing the LAN
+            _LOGGER.warning(
+                "SNOO %s cloud channel setup failed too: %s: %s",
+                self.instance_name,
+                type(cloud_err).__name__,
+                cloud_err,
+            )
+        self._schedule_lan_probe()
+
+    def _schedule_lan_probe(self) -> None:
+        """(Re)arm the timer that tries the LAN again while on the cloud."""
+        if self._lan_probe_unsub is not None:
+            self._lan_probe_unsub()
+            self._lan_probe_unsub = None
+        if self._stop.is_set() or self._local_client is None:
+            return
+        self._lan_probe_unsub = async_call_later(
+            self.hass, LAN_PROBE_INTERVAL, self._async_lan_probe_due
+        )
+
+    async def _async_lan_probe_due(self, _now: Any) -> None:
+        """Timer callback: switch back to the LAN if the device answers there."""
+        self._lan_probe_unsub = None
+        if self._stop.is_set() or self._local_client is None:
+            return
+        try:
+            await self._async_resolve_host()
+            raw = await self.hass.async_add_executor_job(
+                self._local_client.get_state
+            )
+            data = SnooData.from_dict(raw)
+        except Exception as err:  # noqa: BLE001 - stay on the cloud, try later
+            _LOGGER.debug(
+                "SNOO %s still not reachable on the LAN: %s: %s",
+                self.instance_name,
+                type(err).__name__,
+                err,
+            )
+            self._schedule_lan_probe()
+            return
+        if self._stop.is_set():
+            return
+        self._stop_cloud_subscription()
+        self.async_set_updated_data(data)
+        self._start_local()
+        # WARNING, like the switch to the cloud, so a log at WARNING shows the
+        # degraded period ending as well as starting.
+        _LOGGER.warning(
+            "SNOO %s reachable on the LAN again (host %s); switched back to the "
+            "local channel",
+            self.instance_name,
+            self._local_client.host,
+        )
 
     async def _async_refetch_local_token(self) -> None:
         """Re-read this SNOO's local token from the cloud into the LAN client.
@@ -469,9 +594,12 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
     def _run_stream(self) -> None:
         """Background thread: read the SSE stream, push SnooData to the loop."""
         assert self._local_client is not None
+        failures = 0
         while not self._stop.is_set():
             # Re-resolve first so a DHCP change is picked up on reconnect.
             self._resolve_host_blocking()
+            got_event = False
+            last_error: BaseException | None = None
             try:
                 for raw in self._local_client.stream_state(
                     should_stop=self._stop.is_set
@@ -483,13 +611,34 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                     except Exception:  # noqa: BLE001 - skip a malformed event
                         _LOGGER.debug("Skipping unparseable SNOO state: %s", raw)
                         continue
+                    got_event = True
                     self.hass.loop.call_soon_threadsafe(
                         self.async_set_updated_data, data
                     )
-            except SnooLocalError as err:
+            except (SnooLocalError, OSError) as err:
+                # OSError covers a refused or timed-out connect and a read
+                # failed by TCP keepalive.
+                last_error = err
                 self.hass.loop.call_soon_threadsafe(self.async_set_update_error, err)
-            except Exception:  # noqa: BLE001 - never let the reader thread die
+            except Exception as err:  # noqa: BLE001 - never let the reader thread die
+                last_error = err
                 _LOGGER.exception("Unexpected error in SNOO state stream")
+            if self._stop.is_set():
+                break
+            failures = 0 if got_event else failures + 1
+            if failures:
+                _LOGGER.debug(
+                    "SNOO %s LAN stream attempt %d/%d failed: %s",
+                    self.instance_name,
+                    failures,
+                    LAN_FAILURES_BEFORE_CLOUD,
+                    last_error or "no state received",
+                )
+            if failures >= LAN_FAILURES_BEFORE_CLOUD:
+                self.hass.loop.call_soon_threadsafe(
+                    self._request_cloud_switch, failures, last_error
+                )
+                return
             if self._stop.wait(RECONNECT_DELAY):
                 break
 
@@ -499,6 +648,9 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         if self._token_refresh_unsub is not None:
             self._token_refresh_unsub()
             self._token_refresh_unsub = None
+        if self._lan_probe_unsub is not None:
+            self._lan_probe_unsub()
+            self._lan_probe_unsub = None
         if self._thread is not None:
             await self.hass.async_add_executor_job(self._thread.join, 5.0)
         await super().async_shutdown()

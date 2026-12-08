@@ -90,6 +90,35 @@ class SnooLocalResponseError(SnooLocalError):
 # this only stops a misbehaving peer from growing the buffer without end).
 MAX_RESPONSE_BYTES = 1 << 20
 
+# TCP keepalive on the long-lived /state stream. An idle SNOO sends nothing
+# (no SSE heartbeat), so without this a device that drops off the network
+# without a reset leaves the stream waiting forever. With it the kernel probes
+# after KEEPALIVE_IDLE quiet seconds and fails the read after KEEPALIVE_COUNT
+# unanswered probes, i.e. about a minute.
+KEEPALIVE_IDLE = 30
+KEEPALIVE_INTERVAL = 10
+KEEPALIVE_COUNT = 3
+
+
+def enable_keepalive(sock: socket.socket) -> None:
+    """Turn on TCP keepalive with the timings above (best effort per option)."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # Linux names the idle time TCP_KEEPIDLE, macOS TCP_KEEPALIVE.
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(
+        socket, "TCP_KEEPALIVE", None
+    )
+    for option, value in (
+        (idle, KEEPALIVE_IDLE),
+        (getattr(socket, "TCP_KEEPINTVL", None), KEEPALIVE_INTERVAL),
+        (getattr(socket, "TCP_KEEPCNT", None), KEEPALIVE_COUNT),
+    ):
+        if option is None:
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:
+            pass
+
 
 # --- Cloud: mint the local token (one-time) --------------------------------
 
@@ -493,6 +522,7 @@ class SnooLocalDevice:
             token_fingerprint(self.token),
         )
         sock = self._connect()
+        enable_keepalive(sock)
         request = (
             "GET /state HTTP/1.1\r\n"
             + self._headers(

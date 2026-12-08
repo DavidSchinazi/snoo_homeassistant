@@ -11,12 +11,35 @@ remains is mostly verification, lifecycle edge cases, and the upstreaming path.
 
 ## TODO
 
-### Verify the cloud fallback end-to-end
-Only the **local** channel has been exercised live. The cloud fallback
-(`python-snoo` over MQTT) is wired but never run against a real offline device.
-- Test by making the debug SNOO locally unreachable (block `:8443` / its mDNS,
-  or point discovery at a dead host) and confirm it falls back, logs the
-  WARNING, and still controls the device via the cloud.
+### Cloud fallback
+- **Verified at setup (2026-12-07).** With an `iptables` REJECT on the Pi for
+  the debug SNOO's `:8443` only (mDNS still resolving), a config-entry reload
+  logged `not reachable on the LAN ([Errno 111] Connection refused); falling
+  back to the cloud channel` at WARNING, then `using the cloud channel`.
+  `set_sticky_white_noise` on/off went out as cloud commands and the switch
+  state came back over MQTT in ~0.3 s each. Removing the rule and reloading
+  brought the LAN channel back (public key matched the pin).
+- **Done (unit-tested, not yet live): switching channels while running.** The
+  test above showed the fallback was setup-only. Now:
+  - LAN → cloud: after `LAN_FAILURES_BEFORE_CLOUD` (3) consecutive stream
+    attempts with no state event, the reader thread stops and the device
+    moves to the cloud (WARNING `lost the LAN channel …`). A stream that
+    answers but sends no state (e.g. a rejected token) counts as failed.
+  - The `/state` stream now uses TCP keepalive (~60 s), since an idle SNOO
+    sends no heartbeat and a silently vanished device otherwise left the
+    stream waiting forever. Reconnecting on idle was rejected because every
+    reconnect yields a `status_requested` state, which the event entity
+    would fire as a new event.
+  - Cloud → LAN: every `LAN_PROBE_INTERVAL` (5 min) on the cloud, resolve
+    and `GET /state`; on success the device's cloud MQTT subscription is
+    stopped and the LAN reader restarted (WARNING `reachable on the LAN
+    again …`). The local token refresh now runs on either channel.
+  - python-snoo 0.8.3 has no per-device unsubscribe, so the coordinator
+    pops the device from `Snoo._mqtt_callbacks` / `_mqtt_tasks` and cancels
+    the task. A `stop_subscribe(device)` belongs in python-snoo as part of
+    upstreaming.
+- **Open:** verify both switches live, by blocking `:8443` while running and
+  unblocking it, and watching the timings.
 
 ### Handle local-token expiry
 `localConnection.tokenExpiry` is a unix epoch (seconds) — the local token is
