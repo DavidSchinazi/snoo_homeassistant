@@ -171,3 +171,27 @@ def test_token_fingerprint_hides_token() -> None:
     assert sl.token_fingerprint(token + "x") != fp
     assert sl.token_fingerprint("") == "<none>"
     assert sl.token_fingerprint(None) == "<none>"
+
+
+def test_rejected_command_logs_full_response(caplog) -> None:  # noqa: ANN001
+    body = b'{"error":"unauthorized","detail":"' + b"x" * 3000 + b'"}'
+    reply = (
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n" + body
+    )
+    # Split across reads, and longer than the old 2000-byte cap.
+    device, _ = _device_with([reply[:1500], reply[1500:], b""])
+    with caplog.at_level("WARNING"), pytest.raises(sl.SnooLocalResponseError) as exc:
+        device.start()
+    assert exc.value.status == 401
+    assert exc.value.response == reply.decode()
+    assert "Content-Type: application/json" in caplog.text
+    assert "x" * 3000 in caplog.text
+    assert f"{len(reply)} bytes" in caplog.text
+
+
+def test_empty_reply_is_a_response_error(caplog) -> None:  # noqa: ANN001
+    device, _ = _device_with([b""])
+    with caplog.at_level("WARNING"), pytest.raises(sl.SnooLocalResponseError) as exc:
+        device.start()
+    assert exc.value.status == 0
+    assert "(0 bytes): ''" in caplog.text

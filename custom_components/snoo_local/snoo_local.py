@@ -66,6 +66,25 @@ class SnooLocalError(Exception):
     """Talking to the device's local API failed."""
 
 
+class SnooLocalResponseError(SnooLocalError):
+    """The device answered a command with a non-2xx (or unparseable) response.
+
+    ``status`` is the HTTP status code (0 when there was no parseable status
+    line, e.g. the device closed the connection without answering) and
+    ``response`` is the device's full raw reply, headers and body.
+    """
+
+    def __init__(self, message: str, status: int, response: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.response = response
+
+
+# Upper bound on how much of a command reply we read (a real reply is tiny;
+# this only stops a misbehaving peer from growing the buffer without end).
+MAX_RESPONSE_BYTES = 1 << 20
+
+
 # --- Cloud: mint the local token (one-time) --------------------------------
 
 
@@ -325,8 +344,8 @@ class SnooLocalDevice:
             sock.settimeout(6)
             buf = b""
             try:
-                while len(buf) < 2000:
-                    chunk = sock.recv(2000)
+                while len(buf) < MAX_RESPONSE_BYTES:
+                    chunk = sock.recv(4096)
                     if not chunk:
                         break
                     buf += chunk
@@ -342,8 +361,20 @@ class SnooLocalDevice:
         if len(parts) >= 2 and parts[1].isdigit():
             code = int(parts[1])
         if not 200 <= code < 300:
-            raise SnooLocalError(f"{command} -> {status_line!r} {text[:300]!r}")
-        _LOGGER.debug("SNOO %s local %s -> %s %s", self.sni, command, code, text[:300])
+            response = buf.decode(errors="replace")
+            # Log the device's whole reply, headers included, verbatim (repr
+            # so an empty reply or stray control bytes are visible).
+            _LOGGER.warning(
+                "SNOO %s local %s rejected; full response (%d bytes): %r",
+                self.sni,
+                command,
+                len(buf),
+                response,
+            )
+            raise SnooLocalResponseError(
+                f"{command} -> {status_line!r} {text[:300]!r}", code, response
+            )
+        _LOGGER.debug("SNOO %s local %s -> %s %s", self.sni, command, code, text)
         return {"status": code, "body": text}
 
     def get_state(self, timeout: float = 8.0) -> dict[str, Any]:

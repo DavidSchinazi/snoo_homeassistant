@@ -231,3 +231,86 @@ def test_cloud_commands_log_cause_and_reraise(caplog) -> None:  # noqa: ANN001
     assert "mqtt publish timed out" in caplog.text
     assert "...abcd" in caplog.text
     assert "cloud-secret-token" not in caplog.text
+
+
+class _FlakyClient(_RecordingClient):
+    """Fails ``start`` until its token equals ``good_token``."""
+
+    def __init__(self, good_token: str) -> None:
+        super().__init__()
+        self.good_token = good_token
+
+    def start(self):
+        self.calls.append(("start", self.token))
+        if self.token != self.good_token:
+            raise SnooLocalError("start_snoo -> 'HTTP/1.1 401 Unauthorized' ''")
+
+
+def _refetcher(client: _RecordingClient, new_token: str):  # noqa: ANN202
+    async def refetch() -> None:
+        client.token = new_token
+
+    return refetch
+
+
+def test_retry_with_new_token_succeeds(caplog) -> None:  # noqa: ANN001
+    client = _FlakyClient(good_token="fresh-secret-token-9999")
+    adapter = SnooLocalCommands(
+        _FakeHass(), client, _refetcher(client, "fresh-secret-token-9999")
+    )
+    asyncio.run(adapter.start_snoo(None))
+    assert client.calls == [
+        ("start", "local-secret-token-wxyz"),
+        ("start", "fresh-secret-token-9999"),
+    ]
+    assert "old ...wxyz" in caplog.text
+    assert "new ...9999" in caplog.text
+    assert "retry succeeded (token changed" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+def test_retry_with_same_token_is_flagged_unchanged(caplog) -> None:  # noqa: ANN001
+    class _OnceFailing(_RecordingClient):
+        def start(self):
+            self.calls.append(("start",))
+            if len(self.calls) == 1:
+                raise OSError("connection reset")
+
+    client = _OnceFailing()
+    adapter = SnooLocalCommands(_FakeHass(), client, _refetcher(client, client.token))
+    asyncio.run(adapter.start_snoo(None))
+    assert len(client.calls) == 2
+    assert "retry succeeded (token UNCHANGED" in caplog.text
+
+
+def test_retry_failure_raises(caplog) -> None:  # noqa: ANN001
+    client = _FlakyClient(good_token="never")
+    adapter = SnooLocalCommands(_FakeHass(), client, _refetcher(client, "other-tok-1"))
+    with pytest.raises(SnooCommandException):
+        asyncio.run(adapter.start_snoo(None))
+    assert "retry failed too (token changed)" in caplog.text
+
+
+def test_refetch_failure_keeps_original_error(caplog) -> None:  # noqa: ANN001
+    client = _FlakyClient(good_token="never")
+
+    async def broken() -> None:
+        raise RuntimeError("cloud down")
+
+    adapter = SnooLocalCommands(_FakeHass(), client, broken)
+    with pytest.raises(SnooCommandException, match="401"):
+        asyncio.run(adapter.start_snoo(None))
+    assert len(client.calls) == 1
+    assert "could not re-fetch the local token" in caplog.text
+    assert "cloud down" in caplog.text
+
+
+def test_failure_log_names_partial_command(caplog) -> None:  # noqa: ANN001
+    class _Failing(_RecordingClient):
+        def send_command(self, command: str, **extra):
+            raise SnooLocalError("nope")
+
+    adapter = SnooLocalCommands(_FakeHass(), _Failing())
+    with pytest.raises(SnooCommandException):
+        asyncio.run(adapter.set_level(None, SnooLevels.level2))
+    assert "send_command('go_to_state', state='LEVEL2', hold='off')" in caplog.text

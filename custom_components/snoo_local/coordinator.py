@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import threading
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from python_snoo.containers import SnooData, SnooDevice
@@ -26,7 +27,12 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import logging
 
 from .discovery import async_resolve_host
-from .snoo_local import SnooLocalDevice, SnooLocalError, token_fingerprint
+from .snoo_local import (
+    SnooLocalDevice,
+    SnooLocalError,
+    fetch_devices,
+    token_fingerprint,
+)
 
 type SnooConfigEntry = ConfigEntry[dict[str, SnooCoordinator]]
 
@@ -34,6 +40,17 @@ _LOGGER = logging.getLogger(__name__)
 
 # Delay before reconnecting after the local stream drops or errors.
 RECONNECT_DELAY = 5.0
+
+
+def _describe(call: Any) -> str:
+    """Name a LAN client call for the log, e.g. ``send_command('go_to_state')``."""
+    if isinstance(call, functools.partial):
+        args = ", ".join(
+            [repr(a) for a in call.args]
+            + [f"{k}={v!r}" for k, v in call.keywords.items()]
+        )
+        return f"{getattr(call.func, '__name__', 'command')}({args})"
+    return getattr(call, "__name__", "command")
 
 
 class SnooLocalCommands:
@@ -48,24 +65,81 @@ class SnooLocalCommands:
     and ignored (the adapter already targets one device).
     """
 
-    def __init__(self, hass: HomeAssistant, client: SnooLocalDevice) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        client: SnooLocalDevice,
+        refetch_token: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._hass = hass
         self._client = client
+        # Re-reads the local token from the cloud into ``client.token``. When
+        # set, a failed command is retried once after calling it.
+        self._refetch_token = refetch_token
+
+    def _fail(self, call: Any, err: BaseException, what: str) -> None:
+        _LOGGER.warning(
+            "SNOO %s local %s %s: %s: %s (host %s, token %s)",
+            self._client.sni,
+            _describe(call),
+            what,
+            type(err).__name__,
+            err,
+            self._client.host,
+            token_fingerprint(self._client.token),
+        )
 
     async def _run(self, call: Any) -> None:
         try:
             await self._hass.async_add_executor_job(call)
+            return
         except (SnooLocalError, OSError) as err:
             # The entities turn this into a generic "<name> failed" message and
             # drop the cause, so log it here where it is still known.
+            self._fail(call, err, "failed")
+            first = err
+        if self._refetch_token is None:
+            raise SnooCommandException(str(first)) from first
+
+        # Retry once with a freshly fetched token. Both fingerprints are logged
+        # so a success can be told apart: a changed token means the refetch
+        # fixed it; an unchanged one means the retry alone (a transient
+        # failure) did.
+        old = self._client.token
+        try:
+            await self._refetch_token()
+        except Exception as err:  # noqa: BLE001 - keep the original failure
             _LOGGER.warning(
-                "SNOO %s local command failed: %s (host %s, token %s)",
+                "SNOO %s could not re-fetch the local token, not retrying: "
+                "%s: %s (token %s)",
                 self._client.sni,
+                type(err).__name__,
                 err,
-                self._client.host,
-                token_fingerprint(self._client.token),
+                token_fingerprint(old),
             )
+            raise SnooCommandException(str(first)) from first
+        new = self._client.token
+        changed = "changed" if new != old else "UNCHANGED"
+        _LOGGER.warning(
+            "SNOO %s retrying command with re-fetched local token: old %s, "
+            "new %s (%s)",
+            self._client.sni,
+            token_fingerprint(old),
+            token_fingerprint(new),
+            changed,
+        )
+        try:
+            await self._hass.async_add_executor_job(call)
+        except (SnooLocalError, OSError) as err:
+            self._fail(call, err, f"retry failed too (token {changed})")
             raise SnooCommandException(str(err)) from err
+        _LOGGER.warning(
+            "SNOO %s retry succeeded (token %s: old %s, new %s)",
+            self._client.sni,
+            changed,
+            token_fingerprint(old),
+            token_fingerprint(new),
+        )
 
     async def start_snoo(self, device: SnooDevice) -> None:
         """Start a soothing session."""
@@ -238,13 +312,46 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         raw = await self.hass.async_add_executor_job(self._local_client.get_state)
         self.async_set_updated_data(SnooData.from_dict(raw))
         # Commands now go to the device directly instead of through the cloud.
-        self.snoo = SnooLocalCommands(self.hass, self._local_client)
+        self.snoo = SnooLocalCommands(
+            self.hass, self._local_client, self._async_refetch_local_token
+        )
         self._thread = threading.Thread(
             target=self._run_stream,
             name=f"snoo_local_{self.device_unique_id}",
             daemon=True,
         )
         self._thread.start()
+
+    async def _async_refetch_local_token(self) -> None:
+        """Re-read this SNOO's local token from the cloud into the LAN client.
+
+        Uses the cloud client's current IdToken (python-snoo keeps it
+        refreshed). The reader thread picks the new token up on its next
+        reconnect, since it reads ``client.token`` per connection.
+        """
+        assert self._local_client is not None
+        tokens = self.cloud.tokens
+        if tokens is None:
+            raise SnooLocalError("no cloud tokens to fetch the local token with")
+        devices = await self.hass.async_add_executor_job(
+            fetch_devices, tokens.aws_id
+        )
+        for device in devices:
+            if device.serial == self.device_unique_id:
+                _LOGGER.info(
+                    "SNOO %s re-fetched local token %s (expiry %s, cert %s)",
+                    self.instance_name,
+                    token_fingerprint(device.local_token),
+                    device.token_expiry or "<none>",
+                    device.cert_fp or "<none>",
+                )
+                self._local_client.token = device.local_token
+                if device.cert_fp:
+                    self._local_client.cert_fp = device.cert_fp
+                return
+        raise SnooLocalError(
+            f"{self.instance_name} has no local token in the account's device list"
+        )
 
     async def _async_resolve_host(self) -> None:
         """Resolve the mDNS instance name and point the client at the result."""

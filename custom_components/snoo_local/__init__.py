@@ -51,6 +51,13 @@ async def _async_local_tokens(
             err,
         )
         return {}
+    for device in devices:
+        _LOGGER.debug(
+            "SNOO %s local token %s (expiry %s)",
+            device.instance_name,
+            token_fingerprint(device.local_token),
+            device.token_expiry or "<none>",
+        )
     return {device.serial: (device.local_token, device.cert_fp) for device in devices}
 
 
