@@ -550,3 +550,53 @@ def test_probe_failure_stays_on_cloud() -> None:
     assert calls == ["resolve", "schedule_probe"]
     assert not task.cancelled
     assert coordinator.updates == []
+
+
+# -- The channel a device lands on is always logged at WARNING ---------------
+
+import logging  # noqa: E402
+
+
+def _warnings(caplog) -> list[str]:  # noqa: ANN001
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_setup_on_the_lan_logs_at_warning(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+
+    async def setup_local() -> None:
+        calls.append("setup_local")
+
+    coordinator._setup_local = setup_local
+    coordinator._schedule_token_refresh = lambda: None
+    asyncio.run(coordinator.setup())
+    assert calls == ["setup_local"]
+    assert _warnings(caplog) == ["SNOO Snoo_3286 connected over the LAN (local channel)"]
+
+
+def test_setup_without_local_credentials_logs_at_warning(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    coordinator._local_client = None
+    calls = _recording(coordinator)
+    asyncio.run(coordinator.setup())
+    assert calls == ["setup_cloud"]
+    assert _warnings(caplog) == [
+        "SNOO Snoo_3286 has no local credentials from the cloud; using the "
+        "cloud channel"
+    ]
+
+
+def test_setup_fallback_logs_at_warning(caplog) -> None:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    calls = _recording(coordinator)
+
+    async def setup_local() -> None:
+        raise SnooLocalError("Could not find Snoo_3286 on the network via mDNS")
+
+    coordinator._setup_local = setup_local
+    coordinator._schedule_token_refresh = lambda: None
+    asyncio.run(coordinator.setup())
+    assert calls == ["setup_cloud", "schedule_probe"]
+    assert len(_warnings(caplog)) == 1
+    assert "falling back to the cloud channel" in _warnings(caplog)[0]

@@ -55,16 +55,6 @@ the device ever generates a new key (factory reset?), until the cloud's
 `certFp` catches up. A failed command re-fetches `certFp` along with the token,
 but nobody has watched this happen yet.
 
-### Channel visibility in logs
-Local success logs at **INFO**; the cloud fallback and switches between
-channels log at **WARNING**. On a box whose
-logger is at WARNING (the Pi), a healthy local connection is invisible.
-Command failures, retries, failed token refreshes and public-key pin
-mismatches log at WARNING. The README's troubleshooting section documents
-raising the loggers.
-- **Open:** is "normal = INFO, degraded = WARNING" the right split, or should the
-  active channel always be visible?
-
 ### Manifest `loggers`
 `manifest.json` has `"loggers": ["snoo"]` (inherited from core), but this code
 logs under `custom_components.snoo_local.*`.

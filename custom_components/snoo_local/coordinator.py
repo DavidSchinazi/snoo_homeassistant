@@ -333,8 +333,18 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self._lan_probe_unsub: CALLBACK_TYPE | None = None
 
     async def setup(self) -> None:
-        """Bring up the LAN channel if possible, else the cloud channel."""
+        """Bring up the LAN channel if possible, else the cloud channel.
+
+        Every way a device lands on a channel, here and when switching at
+        runtime, logs at WARNING, so the active channel is visible even with
+        the logger at WARNING (the default).
+        """
         if self._local_client is None:
+            _LOGGER.warning(
+                "SNOO %s has no local credentials from the cloud; using the "
+                "cloud channel",
+                self.instance_name,
+            )
             await self._setup_cloud()
             return
         # Keep the local token fresh whichever channel is in use, so a device
@@ -350,7 +360,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                 err,
             )
         else:
-            _LOGGER.info(
+            _LOGGER.warning(
                 "SNOO %s connected over the LAN (local channel)",
                 self.instance_name,
             )
@@ -483,8 +493,6 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self._stop_cloud_subscription()
         self.async_set_updated_data(data)
         self._start_local()
-        # WARNING, like the switch to the cloud, so a log at WARNING shows the
-        # degraded period ending as well as starting.
         _LOGGER.warning(
             "SNOO %s reachable on the LAN again (host %s); switched back to the "
             "local channel",

@@ -65,8 +65,8 @@ SSE + `/command`), and falls back to the Happiest Baby cloud via `python-snoo`
 when it isn't — matching core's behaviour so the integration keeps working while
 a device is offline locally. The choice is revisited while running (repeated
 LAN reconnect failures move a device to the cloud; a periodic LAN probe moves it
-back). The channel in use is logged per device (local = INFO, cloud fallback and
-switches between channels = WARNING). See [cert note](reverse-engineering.md) for how
+back). The channel in use is logged per device at WARNING, whenever it is chosen
+(at setup and on every switch), so it is visible with the default logger. See [cert note](reverse-engineering.md) for how
 the device's public key is pinned.
 
 This adds a real dependency — `python-snoo==0.8.3` in the manifest — so the

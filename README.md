@@ -149,9 +149,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest
 ## Troubleshooting & debug logging
 
 Home Assistant shows a failed command only as e.g. "Starting Start failed"; the
-cause is in the log. Failures, token-refresh retries and the cloud fallback log
-at WARNING, so they show up with the default logger. For everything else —
-which channel each device uses, every LAN request and response, and each token
+cause is in the log. The channel each device uses, failures, token-refresh
+retries and the cloud fallback log at WARNING, so they show up with the default
+logger. For everything else — every LAN request and response, and each token
 refresh — raise the integration's loggers in `configuration.yaml`:
 
 ```yaml
@@ -175,7 +175,11 @@ What to look for:
   `local TLS public key … (matches the cloud pin)`. A mismatch logs at WARNING
   with both values (`does not match the cloud pin …; refusing to send the
   token`), and the command or state stream fails with `SnooLocalPinError`.
-- **Channel switches** log at WARNING in both directions: `lost the LAN
+- **The channel each device uses** is logged at WARNING whenever it is
+  chosen. At setup that's `connected over the LAN (local channel)`, `not
+  reachable on the LAN (…); falling back to the cloud channel`, or `has no
+  local credentials from the cloud; using the cloud channel`. While running,
+  switches log in both directions: `lost the LAN
   channel (N reconnects failed, last error: …); switching to the cloud
   channel`, and later `reachable on the LAN again …; switched back to the local
   channel`. Each failed LAN reconnect, and each LAN probe while on the cloud,
