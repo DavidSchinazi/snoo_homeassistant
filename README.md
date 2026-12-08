@@ -46,7 +46,7 @@ use.
   way it is (minimal divergence from core; the goal of a small upstream PR).
 - [`docs/reverse-engineering.md`](docs/reverse-engineering.md) — how the local
   API was worked out, and what each cloud/device endpoint returns.
-- [`docs/roadmap.md`](docs/roadmap.md) — remaining work and open questions.
+- [`docs/roadmap.md`](docs/roadmap.md) — remaining work.
 
 ## How it works
 

@@ -1,6 +1,6 @@
-# Roadmap & open questions
+# Roadmap
 
-What's left to do, and the decisions still open. See [philosophy](philosophy.md)
+What's left to do. See [philosophy](philosophy.md)
 for the rules any of this must respect.
 
 ## Status (2026-12-07)
@@ -46,20 +46,3 @@ booting HA; `tests/test_client.py` is stdlib-only. There's **no** full config-
 entry/entity test because `pytest-homeassistant-custom-component` has no release
 for HA 2026.12.0 yet.
 - Add proper setup/flow tests once that harness catches up.
-
-## Open questions / not yet decided
-
-### Manifest `loggers`
-`manifest.json` has `"loggers": ["snoo"]` (inherited from core), but this code
-logs under `custom_components.snoo_local.*`.
-- **Open:** confirm whether that key should list our logger namespace.
-
-### Packaging / install
-Install is clone + symlink + `git pull` + restart (see the README). No HACS.
-- **Open:** add a `hacs.json` for one-click HACS install, or keep the symlink
-  workflow? (The symlink workflow is what makes the dependency-free local path
-  shine on a Dockerised HA.)
-
-### Quality scale
-`quality_scale.yaml` is core's (bronze). Upstreaming would need to satisfy the
-scale's rules for the local additions too.
