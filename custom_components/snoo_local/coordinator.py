@@ -26,7 +26,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import logging
 
 from .discovery import async_resolve_host
-from .snoo_local import SnooLocalDevice, SnooLocalError
+from .snoo_local import SnooLocalDevice, SnooLocalError, token_fingerprint
 
 type SnooConfigEntry = ConfigEntry[dict[str, SnooCoordinator]]
 
@@ -55,7 +55,16 @@ class SnooLocalCommands:
     async def _run(self, call: Any) -> None:
         try:
             await self._hass.async_add_executor_job(call)
-        except SnooLocalError as err:
+        except (SnooLocalError, OSError) as err:
+            # The entities turn this into a generic "<name> failed" message and
+            # drop the cause, so log it here where it is still known.
+            _LOGGER.warning(
+                "SNOO %s local command failed: %s (host %s, token %s)",
+                self._client.sni,
+                err,
+                self._client.host,
+                token_fingerprint(self._client.token),
+            )
             raise SnooCommandException(str(err)) from err
 
     async def start_snoo(self, device: SnooDevice) -> None:
@@ -78,6 +87,63 @@ class SnooLocalCommands:
                 state=state,
                 hold="on" if hold else "off",
             )
+        )
+
+
+class SnooCloudCommands:
+    """Wraps ``python-snoo``'s :class:`Snoo` commands to log what they do.
+
+    Same interface as :class:`SnooLocalCommands`. ``python-snoo`` raises a bare
+    :class:`SnooCommandException` whose cause is the real error, and the
+    entities discard both, so failures are logged here with that cause and a
+    fingerprint of the cloud token the command was sent with.
+    """
+
+    def __init__(self, cloud: Snoo) -> None:
+        self._cloud = cloud
+
+    def _token(self) -> str:
+        tokens = self._cloud.tokens
+        return token_fingerprint(tokens.snoo if tokens else None)
+
+    async def _run(self, name: str, device: SnooDevice, call: Any) -> None:
+        _LOGGER.debug(
+            "SNOO %s cloud command %s with token %s",
+            device.serialNumber[:4],
+            name,
+            self._token(),
+        )
+        try:
+            await call
+        except SnooCommandException as err:
+            _LOGGER.warning(
+                "SNOO %s cloud command %s failed: %r (cause %r, token %s)",
+                device.serialNumber[:4],
+                name,
+                err,
+                err.__cause__,
+                self._token(),
+            )
+            raise
+
+    async def start_snoo(self, device: SnooDevice) -> None:
+        """Start a soothing session."""
+        await self._run("start_snoo", device, self._cloud.start_snoo(device))
+
+    async def set_sticky_white_noise(self, device: SnooDevice, on: bool) -> None:
+        """Turn sticky white noise (Sleepytime sounds) on or off."""
+        await self._run(
+            "set_sticky_white_noise",
+            device,
+            self._cloud.set_sticky_white_noise(device, on),
+        )
+
+    async def set_level(
+        self, device: SnooDevice, level: Any, hold: bool = False
+    ) -> None:
+        """Go to a soothing level, optionally holding (level lock) at it."""
+        await self._run(
+            "set_level", device, self._cloud.set_level(device, level, hold)
         )
 
 
@@ -111,7 +177,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self.device_unique_id = device.serialNumber
         self.device = device
         self.sensor_data_set: bool = False
-        self.snoo = snoo
+        self.snoo: Snoo | SnooCloudCommands | SnooLocalCommands = snoo
         self.cloud = snoo
         # The LAN name the SNOO advertises over mDNS is Snoo_<first 4 serial
         # digits>, and its TLS server name is <that>.local.
@@ -120,6 +186,11 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self._local_client: SnooLocalDevice | None = None
         if local is not None:
             token, cert_fp = local
+            _LOGGER.debug(
+                "SNOO %s local token %s",
+                self.instance_name,
+                token_fingerprint(token),
+            )
             self._local_client = SnooLocalDevice(
                 host="",
                 token=token,
@@ -151,11 +222,11 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
 
     async def _setup_cloud(self) -> None:
         """Subscribe over the cloud (``python-snoo`` over MQTT)."""
-        self.snoo = self.cloud
-        self.snoo.start_subscribe(self.device, self.async_set_updated_data)
+        self.snoo = SnooCloudCommands(self.cloud)
+        self.cloud.start_subscribe(self.device, self.async_set_updated_data)
         # After we subscribe - get the status so that we have something to start
         # with. We only need to do this once. The device will auto update otherwise.
-        await self.snoo.get_status(self.device)
+        await self.cloud.get_status(self.device)
         _LOGGER.info(
             "SNOO %s using the cloud channel", self.instance_name
         )

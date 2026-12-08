@@ -206,6 +206,20 @@ def fetch_devices(id_token: str) -> list[SnooDevice]:
 # --- Local: talk to the device on the LAN ----------------------------------
 
 
+def token_fingerprint(token: str | None) -> str:
+    """Return a loggable stand-in for a secret token, never the token itself.
+
+    Shows the last four characters (enough to match against a token seen
+    elsewhere) plus a short SHA-256 prefix and the length (so a changed token is
+    obvious even when its tail happens to match). JWTs all start ``eyJ``, so a
+    prefix would be useless.
+    """
+    if not token:
+        return "<none>"
+    digest = hashlib.sha256(token.encode()).hexdigest()[:8]
+    return f"...{token[-4:]} (sha256:{digest}, len {len(token)})"
+
+
 def _cert_fingerprint_b64(der: bytes) -> str:
     return base64.b64encode(hashlib.sha256(der).digest()).decode()
 
@@ -289,6 +303,13 @@ class SnooLocalDevice:
         """
         payload = {"command": command, **extra}
         body = json.dumps(payload).encode()
+        _LOGGER.debug(
+            "SNOO %s local POST /command %s via %s with token %s",
+            self.sni,
+            payload,
+            self.host,
+            token_fingerprint(self.token),
+        )
         sock = self._connect()
         try:
             request = (
@@ -321,7 +342,8 @@ class SnooLocalDevice:
         if len(parts) >= 2 and parts[1].isdigit():
             code = int(parts[1])
         if not 200 <= code < 300:
-            raise SnooLocalError(f"{command} -> {status_line} {text}")
+            raise SnooLocalError(f"{command} -> {status_line!r} {text[:300]!r}")
+        _LOGGER.debug("SNOO %s local %s -> %s %s", self.sni, command, code, text[:300])
         return {"status": code, "body": text}
 
     def get_state(self, timeout: float = 8.0) -> dict[str, Any]:
@@ -347,6 +369,12 @@ class SnooLocalDevice:
         """
         import time
 
+        _LOGGER.debug(
+            "SNOO %s local GET /state via %s with token %s",
+            self.sni,
+            self.host,
+            token_fingerprint(self.token),
+        )
         sock = self._connect()
         request = (
             "GET /state HTTP/1.1\r\n"

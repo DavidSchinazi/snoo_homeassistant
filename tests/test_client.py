@@ -160,3 +160,14 @@ def test_parse_devices_skips_unusable() -> None:
     assert sl.parse_devices(
         {"snoo": [{"serialNumber": "12", "localConnection": {"token": "x"}}]}
     ) == []
+
+
+def test_token_fingerprint_hides_token() -> None:
+    token = "eyJhbGciOiJSUzI1NiJ9.payload.signature1234"
+    fp = sl.token_fingerprint(token)
+    assert fp.startswith("...1234 (sha256:")
+    assert f"len {len(token)}" in fp
+    assert "payload" not in fp
+    assert sl.token_fingerprint(token + "x") != fp
+    assert sl.token_fingerprint("") == "<none>"
+    assert sl.token_fingerprint(None) == "<none>"

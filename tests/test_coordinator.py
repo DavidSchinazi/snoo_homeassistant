@@ -26,7 +26,10 @@ pytest.importorskip("homeassistant")
 from python_snoo.containers import SnooData, SnooLevels  # noqa: E402
 from python_snoo.exceptions import SnooCommandException  # noqa: E402
 
-from custom_components.snoo_local.coordinator import SnooLocalCommands  # noqa: E402
+from custom_components.snoo_local.coordinator import (  # noqa: E402
+    SnooCloudCommands,
+    SnooLocalCommands,
+)
 from custom_components.snoo_local.snoo_local import SnooLocalError  # noqa: E402
 
 
@@ -103,6 +106,10 @@ class _FakeHass:
 class _RecordingClient:
     """Records the LAN client calls the adapter makes."""
 
+    sni = "Snoo_3286.local"
+    host = "10.0.0.5"
+    token = "local-secret-token-wxyz"
+
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
@@ -156,3 +163,71 @@ def test_adapter_wraps_local_error() -> None:
     adapter = SnooLocalCommands(_FakeHass(), _FailingClient())
     with pytest.raises(SnooCommandException):
         asyncio.run(adapter.start_snoo(None))
+
+
+def test_adapter_logs_local_error_without_token(caplog) -> None:  # noqa: ANN001
+    """A LAN failure is logged with its cause and only a token fingerprint."""
+
+    class _FailingClient(_RecordingClient):
+        def start(self):
+            raise SnooLocalError("start_snoo -> 'HTTP/1.1 401 Unauthorized' ''")
+
+    adapter = SnooLocalCommands(_FakeHass(), _FailingClient())
+    with pytest.raises(SnooCommandException):
+        asyncio.run(adapter.start_snoo(None))
+    assert "401 Unauthorized" in caplog.text
+    assert "...wxyz" in caplog.text
+    assert "local-secret-token" not in caplog.text
+
+
+class _FakeDevice:
+    serialNumber = "3286204726327812"
+
+
+class _FakeCloud:
+    """Stands in for python-snoo's Snoo: records commands, can fail."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.calls: list[tuple] = []
+        self.fail = fail
+        self.tokens = type("T", (), {"snoo": "cloud-secret-token-abcd"})()
+
+    async def _do(self, *call):  # noqa: ANN002
+        self.calls.append(call)
+        if self.fail:
+            try:
+                raise TimeoutError("mqtt publish timed out")
+            except TimeoutError as err:
+                raise SnooCommandException from err
+
+    def start_snoo(self, device):  # noqa: ANN001
+        return self._do("start_snoo", device)
+
+    def set_sticky_white_noise(self, device, on):  # noqa: ANN001
+        return self._do("set_sticky_white_noise", device, on)
+
+    def set_level(self, device, level, hold=False):  # noqa: ANN001
+        return self._do("set_level", device, level, hold)
+
+
+def test_cloud_commands_pass_through() -> None:
+    cloud = _FakeCloud()
+    commands = SnooCloudCommands(cloud)
+    device = _FakeDevice()
+    asyncio.run(commands.start_snoo(device))
+    asyncio.run(commands.set_sticky_white_noise(device, True))
+    asyncio.run(commands.set_level(device, SnooLevels.level2, hold=True))
+    assert cloud.calls == [
+        ("start_snoo", device),
+        ("set_sticky_white_noise", device, True),
+        ("set_level", device, SnooLevels.level2, True),
+    ]
+
+
+def test_cloud_commands_log_cause_and_reraise(caplog) -> None:  # noqa: ANN001
+    commands = SnooCloudCommands(_FakeCloud(fail=True))
+    with pytest.raises(SnooCommandException):
+        asyncio.run(commands.start_snoo(_FakeDevice()))
+    assert "mqtt publish timed out" in caplog.text
+    assert "...abcd" in caplog.text
+    assert "cloud-secret-token" not in caplog.text

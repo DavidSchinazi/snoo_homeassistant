@@ -20,7 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN
 from .coordinator import SnooConfigEntry, SnooCoordinator
-from .snoo_local import SnooAuthError, fetch_devices
+from .snoo_local import SnooAuthError, fetch_devices, token_fingerprint
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,6 +71,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: SnooConfigEntry) -> None
         ) from ex
     except SnooAuthException as ex:
         raise ConfigEntryNotReady from ex
+    _LOGGER.debug(
+        "Snoo cloud authorized for %s: snoo token %s, AWS id %s, access %s, "
+        "refresh %s",
+        entry.title,
+        token_fingerprint(tokens.snoo),
+        token_fingerprint(tokens.aws_id),
+        token_fingerprint(tokens.aws_access),
+        token_fingerprint(tokens.aws_refresh),
+    )
     try:
         devices = await snoo.get_devices()
     except SnooDeviceError as ex:
