@@ -39,10 +39,3 @@ Goal: contribute local support to the official integration.
   subscription. A `stop_subscribe(device)` belongs in python-snoo.
 - **Open:** decide the split between the two PRs and the interface python-snoo
   should expose for local control.
-
-### Full `hass`-boot tests
-`tests/test_coordinator.py` tests state parsing + the command adapter without
-booting HA; `tests/test_client.py` is stdlib-only. There's **no** full config-
-entry/entity test because `pytest-homeassistant-custom-component` has no release
-for HA 2026.12.0 yet.
-- Add proper setup/flow tests once that harness catches up.
