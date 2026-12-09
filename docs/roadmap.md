@@ -11,15 +11,6 @@ remains is mostly verification, lifecycle edge cases, and the upstreaming path.
 
 ## TODO
 
-### Local-token rotation
-`localConnection.tokenExpiry` is a unix epoch (seconds) — the local token is
-long-lived but finite. One seen on 2026-12-07 expired at exactly midnight UTC
-(`1796774400`); the cloud gives no issue time, so the real lifetime is unknown.
-- **Open:** learn the cloud's actual rotation pattern from the token-refresh
-  logs, and decide whether a token that keeps failing commands should trigger
-  reauth or the cloud fallback rather than hourly re-fetches. (A state stream
-  that a rejected token leaves empty already moves the device to the cloud.)
-
 ### Upstreaming path (the whole point)
 Goal: contribute local support to the official integration.
 - **python-snoo** ([Lash-L](https://github.com/Lash-L/python-snoo)) — the local

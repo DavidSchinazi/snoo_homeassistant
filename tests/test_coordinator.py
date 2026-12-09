@@ -34,7 +34,10 @@ from custom_components.snoo_local.coordinator import (  # noqa: E402
     parse_token_expiry,
     token_refresh_delay,
 )
-from custom_components.snoo_local.snoo_local import SnooLocalError  # noqa: E402
+from custom_components.snoo_local.snoo_local import (  # noqa: E402
+    SnooLocalError,
+    SnooLocalNoStateError,
+)
 
 
 # A verbatim capture of GET /state from a real SNOO on the LAN. Note the quirks
@@ -422,7 +425,22 @@ def _bare_coordinator(client: _ScriptedClient) -> SnooCoordinator:
         (n, err)
     )
     coordinator._resolve_host_blocking = lambda: None
+    coordinator.refetches = 0
+    coordinator._refetch_token_from_thread = _refetch_script(coordinator, [])
     return coordinator
+
+
+def _refetch_script(coordinator: SnooCoordinator, changed: list[bool]):  # noqa: ANN202
+    """A stand-in for the reader thread's token re-fetch.
+
+    Each call pops whether the token changed (False once the list is empty).
+    """
+
+    def refetch() -> bool:
+        coordinator.refetches += 1
+        return changed.pop(0) if changed else False
+
+    return refetch
 
 
 @pytest.fixture(autouse=True)
@@ -460,6 +478,44 @@ def test_a_stream_that_ends_without_state_counts_as_failed() -> None:
     coordinator = _bare_coordinator(client)
     coordinator._run_stream()
     assert coordinator.switches == [(LAN_FAILURES_BEFORE_CLOUD, None)]
+
+
+def test_a_new_token_gets_one_more_lan_attempt() -> None:
+    n = LAN_FAILURES_BEFORE_CLOUD
+    err = SnooLocalError("no state")
+    # n failures; the re-fetched token works; later, n failures with an
+    # unchanged token.
+    client = _ScriptedClient([err] * n + [[REAL_LOCAL_STATE]] + [err] * n)
+    coordinator = _bare_coordinator(client)
+    coordinator._refetch_token_from_thread = _refetch_script(coordinator, [True])
+    coordinator._run_stream()
+    assert coordinator.refetches == 2  # once per run of failures
+    assert len(coordinator.updates) == 1
+    assert coordinator.switches == [(n, err)]
+    assert client.script == []
+
+
+def test_an_unchanged_token_switches_at_once() -> None:
+    n = LAN_FAILURES_BEFORE_CLOUD
+    client = _ScriptedClient([OSError("down")] * n)
+    coordinator = _bare_coordinator(client)
+    coordinator._run_stream()
+    assert coordinator.refetches == 1
+    assert len(coordinator.switches) == 1
+
+
+def test_a_new_token_that_fails_too_switches() -> None:
+    n = LAN_FAILURES_BEFORE_CLOUD
+    err = SnooLocalError("no state")
+    client = _ScriptedClient([err] * (n + 1))
+    coordinator = _bare_coordinator(client)
+    coordinator._refetch_token_from_thread = _refetch_script(
+        coordinator, [True, True]
+    )
+    coordinator._run_stream()
+    assert coordinator.refetches == 1
+    assert coordinator.switches == [(n, err)]
+    assert client.script == []
 
 
 def test_reader_stopped_for_unload_does_not_switch() -> None:
@@ -552,6 +608,58 @@ def test_probe_failure_stays_on_cloud() -> None:
     assert coordinator.updates == []
 
 
+def _probe_refetch(coordinator: SnooCoordinator, client, new_token: str | None):  # noqa: ANN001
+    """Make the coordinator's token re-fetch hand out ``new_token``."""
+    calls: list[str] = []
+
+    async def refetch() -> None:
+        calls.append("refetch")
+        if new_token is not None:
+            client.token = new_token
+            client.state = REAL_LOCAL_STATE
+
+    coordinator._async_refetch_local_token = refetch
+    return calls
+
+
+def test_probe_retries_with_a_new_token() -> None:
+    client = _ScriptedClient([])
+    client.state = SnooLocalNoStateError("No state received from device")
+    coordinator = _bare_coordinator(client)
+    calls = _recording(coordinator)
+    refetches = _probe_refetch(coordinator, client, "new-token-0000")
+    task = _on_cloud(coordinator)
+    asyncio.run(coordinator._async_lan_probe_due(None))
+    assert refetches == ["refetch"]
+    assert calls == ["resolve", "start_local"]
+    assert task.cancelled
+    assert len(coordinator.updates) == 1
+
+
+def test_probe_with_an_unchanged_token_stays_on_cloud() -> None:
+    client = _ScriptedClient([])
+    client.state = SnooLocalNoStateError("No state received from device")
+    coordinator = _bare_coordinator(client)
+    calls = _recording(coordinator)
+    refetches = _probe_refetch(coordinator, client, None)
+    task = _on_cloud(coordinator)
+    asyncio.run(coordinator._async_lan_probe_due(None))
+    assert refetches == ["refetch"]
+    assert calls == ["resolve", "schedule_probe"]
+    assert not task.cancelled
+
+
+def test_probe_of_an_unreachable_device_does_not_refetch() -> None:
+    client = _ScriptedClient([])
+    client.state = OSError("No route to host")
+    coordinator = _bare_coordinator(client)
+    _recording(coordinator)
+    refetches = _probe_refetch(coordinator, client, "new-token-0000")
+    _on_cloud(coordinator)
+    asyncio.run(coordinator._async_lan_probe_due(None))
+    assert refetches == []
+
+
 # -- The channel a device lands on is always logged at WARNING ---------------
 
 import logging  # noqa: E402
@@ -600,3 +708,43 @@ def test_setup_fallback_logs_at_warning(caplog) -> None:  # noqa: ANN001
     assert calls == ["setup_cloud", "schedule_probe"]
     assert len(_warnings(caplog)) == 1
     assert "falling back to the cloud channel" in _warnings(caplog)[0]
+
+
+# -- The reader thread's token re-fetch runs on the event loop ---------------
+
+
+def _with_real_loop(coordinator: SnooCoordinator, refetch) -> asyncio.AbstractEventLoop:  # noqa: ANN001
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    coordinator.hass.loop = loop
+    coordinator._async_refetch_local_token = refetch
+    del coordinator._refetch_token_from_thread  # the real method
+    return loop
+
+
+def test_thread_refetch_reports_a_changed_token() -> None:
+    client = _ScriptedClient([])
+    coordinator = _bare_coordinator(client)
+
+    async def refetch() -> None:
+        client.token = "new-token-0000"
+
+    loop = _with_real_loop(coordinator, refetch)
+    try:
+        assert coordinator._refetch_token_from_thread() is True
+        assert coordinator._refetch_token_from_thread() is False  # unchanged now
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def test_thread_refetch_failure_counts_as_unchanged() -> None:
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+
+    async def refetch() -> None:
+        raise SnooLocalError("cloud down")
+
+    loop = _with_real_loop(coordinator, refetch)
+    try:
+        assert coordinator._refetch_token_from_thread() is False
+    finally:
+        loop.call_soon_threadsafe(loop.stop)

@@ -72,6 +72,13 @@ class SnooLocalPinError(SnooLocalError):
     """The device's TLS public key does not match the cloud's ``certFp`` pin."""
 
 
+class SnooLocalNoStateError(SnooLocalError):
+    """The device accepted the connection but sent no state.
+
+    This is how it answers a ``/state`` request whose token it rejects.
+    """
+
+
 class SnooLocalResponseError(SnooLocalError):
     """The device answered a command with a non-2xx (or unparseable) response.
 
@@ -496,7 +503,7 @@ class SnooLocalDevice:
         """Return a single current-state snapshot (reads one SSE event)."""
         for state in self.stream_state(read_timeout=2.0, idle_limit=timeout):
             return state
-        raise SnooLocalError("No state received from device")
+        raise SnooLocalNoStateError("No state received from device")
 
     def stream_state(
         self,

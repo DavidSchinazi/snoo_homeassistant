@@ -35,6 +35,7 @@ from .discovery import async_resolve_host
 from .snoo_local import (
     SnooLocalDevice,
     SnooLocalError,
+    SnooLocalNoStateError,
     fetch_devices,
     token_fingerprint,
 )
@@ -51,6 +52,10 @@ RECONNECT_DELAY = 5.0
 # state at once, so an attempt with no event is a failed one. With the 10 s
 # connect timeout and RECONNECT_DELAY this is well under a minute of retrying.
 LAN_FAILURES_BEFORE_CLOUD = 3
+
+# How long the reader thread waits for a token re-fetch from the cloud before
+# giving up on it.
+TOKEN_REFETCH_TIMEOUT = 30.0
 
 # While a device that has local credentials is on the cloud, how often to try
 # the LAN again.
@@ -475,9 +480,20 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             return
         try:
             await self._async_resolve_host()
-            raw = await self.hass.async_add_executor_job(
-                self._local_client.get_state
-            )
+            try:
+                raw = await self.hass.async_add_executor_job(
+                    self._local_client.get_state
+                )
+            except SnooLocalNoStateError:
+                # The device is there but sent nothing: perhaps it rejects the
+                # token. Try once more with a re-fetched one, if it changed.
+                old = self._local_client.token
+                await self._async_refetch_local_token()
+                if self._local_client.token == old:
+                    raise
+                raw = await self.hass.async_add_executor_job(
+                    self._local_client.get_state
+                )
             data = SnooData.from_dict(raw)
         except Exception as err:  # noqa: BLE001 - stay on the cloud, try later
             _LOGGER.debug(
@@ -603,6 +619,9 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         """Background thread: read the SSE stream, push SnooData to the loop."""
         assert self._local_client is not None
         failures = 0
+        # A rejected token looks like any other failed attempt, so the token
+        # is re-fetched once per run of failures before giving up on the LAN.
+        token_refetched = False
         while not self._stop.is_set():
             # Re-resolve first so a DHCP change is picked up on reconnect.
             self._resolve_host_blocking()
@@ -634,6 +653,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             if self._stop.is_set():
                 break
             failures = 0 if got_event else failures + 1
+            if got_event:
+                token_refetched = False
             if failures:
                 _LOGGER.debug(
                     "SNOO %s LAN stream attempt %d/%d failed: %s",
@@ -642,6 +663,16 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                     LAN_FAILURES_BEFORE_CLOUD,
                     last_error or "no state received",
                 )
+            if failures >= LAN_FAILURES_BEFORE_CLOUD and not token_refetched:
+                token_refetched = True
+                if self._refetch_token_from_thread():
+                    _LOGGER.info(
+                        "SNOO %s got a new local token from the cloud; trying "
+                        "the LAN again with it",
+                        self.instance_name,
+                    )
+                    failures -= 1
+                    continue
             if failures >= LAN_FAILURES_BEFORE_CLOUD:
                 self.hass.loop.call_soon_threadsafe(
                     self._request_cloud_switch, failures, last_error
@@ -649,6 +680,24 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                 return
             if self._stop.wait(RECONNECT_DELAY):
                 break
+
+    def _refetch_token_from_thread(self) -> bool:
+        """Reader thread: re-fetch the local token; True if it changed."""
+        assert self._local_client is not None
+        old = self._local_client.token
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._async_refetch_local_token(), self.hass.loop
+            ).result(TOKEN_REFETCH_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - fall through to the cloud
+            _LOGGER.debug(
+                "SNOO %s could not re-fetch the local token: %s: %s",
+                self.instance_name,
+                type(err).__name__,
+                err,
+            )
+            return False
+        return self._local_client.token != old
 
     async def async_shutdown(self) -> None:
         """Stop the LAN reader (if any), then tear the coordinator down."""

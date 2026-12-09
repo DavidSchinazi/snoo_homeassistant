@@ -109,9 +109,27 @@ Key facts learned:
 - `localConnection.tokenExpiry` is a unix epoch in seconds — the local token is
   long-lived but not forever. One observed on 2026-12-07 was `1796774400`
   (exactly 2026-12-09 00:00 UTC, about a day and a half out) and stayed the same
-  across several fetches that day. The response has no issue time, so the full
-  lifetime is unknown; the integration refreshes after half of the *remaining*
-  validity (see [roadmap](roadmap.md)).
+  across several fetches that day. The response has no issue time, so the
+  integration refreshes after half of the *remaining* validity (at most hourly).
+- A `/state` request with a token the device rejects gets an error reply (like
+  `Invalid token format`) with no `data:` events. The client doesn't check the
+  status line on `/state`, so this ends as a stream with no state, which looks
+  like any other failed attempt. That's why the integration re-reads the token
+  once before moving a device to the cloud (and in the LAN probe, when the
+  device answers with no state).
+- **Observed rotation (debug SNOO, 2026-12-08/09).** The cloud hands out a new
+  token once a day, in the afternoon UTC, a little before the old one expires.
+  The new token expires at midnight UTC about a day later:
+
+  | Last fetch with old token | First fetch with new token | Old expiry | New expiry |
+  |---|---|---|---|
+  | 2026-12-08 21:36 UTC | 2026-12-08 22:48 UTC | 2026-12-09 00:00 UTC | 2026-12-10 00:00 UTC |
+  | 2026-12-09 20:51 UTC | 2026-12-09 22:25 UTC | 2026-12-10 00:00 UTC | 2026-12-11 00:00 UTC |
+
+  So the rotation happens between about 21:36 and 22:25 UTC, with 1.5–2.5 h
+  left on the old token, and each token is valid for roughly 26 h. The
+  integration's halving schedule fetched the new token both times before the
+  old one expired, with no failed commands.
 - `localConnection.certFp` is a public-key pin: the base64 SHA-256 of the
   device cert's DER `SubjectPublicKeyInfo`, not of the whole cert (see the
   cert note below).

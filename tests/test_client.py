@@ -73,6 +73,13 @@ def test_get_state_parses_sse_event() -> None:
     assert b"Accept: text/event-stream" in fake.sent
 
 
+def test_get_state_without_an_event_raises_no_state() -> None:
+    # How the device answers a /state request whose token it rejects.
+    device, _ = _device_with([b"HTTP/1.1 200 OK\r\n\r\n", b""])
+    with pytest.raises(sl.SnooLocalNoStateError):
+        device.get_state()
+
+
 def test_stream_enables_tcp_keepalive() -> None:
     # An idle SNOO sends nothing, so keepalive is what notices a dead peer.
     device, fake = _device_with([_sse(SAMPLE_STATE), b""])

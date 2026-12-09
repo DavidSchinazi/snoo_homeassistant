@@ -52,7 +52,7 @@ use.
 
 | Layer | When | What |
 |-------|------|------|
-| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup; then to refresh the local token | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + public-key pin (`certFp`). The token is re-read after half of its remaining validity (`tokenExpiry`; at most hourly) and whenever a LAN command fails, in which case the command is retried once with it. |
+| **Cloud** (Amazon Cognito + Happiest Baby API) | At each startup; then to refresh the local token | Authenticate against the Happiest Baby account and read the account's devices to grab each SNOO's `localConnection` token + public-key pin (`certFp`). The token is re-read after half of its remaining validity (`tokenExpiry`; at most hourly) and whenever a LAN command fails, in which case the command is retried once with it. It is also re-read before a device gives up on the LAN, and when a LAN probe finds the device but gets no state; if it changed, the LAN is tried once more with it. |
 | **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. Before the local token is sent, the device's TLS public key is checked against the cloud's `certFp` (a SHA-256 of the key, not of the whole cert), so the token never reaches an impostor on the LAN. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 | **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
@@ -183,7 +183,9 @@ What to look for:
   channel (N reconnects failed, last error: …); switching to the cloud
   channel`, and later `reachable on the LAN again …; switched back to the local
   channel`. Each failed LAN reconnect, and each LAN probe while on the cloud,
-  logs at DEBUG.
+  logs at DEBUG. If the token re-read before switching brings a new token,
+  `got a new local token from the cloud; trying the LAN again with it` logs at
+  INFO.
 - **The scheduled token refresh** logs `next local token refresh in … h` and,
   when it runs, the old and new tokens with their expiries.
 
