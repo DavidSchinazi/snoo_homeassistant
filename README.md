@@ -203,6 +203,7 @@ custom_components/snoo_local/
   icons.json, quality_scale.yaml        taken verbatim from core
   entity.py, sensor.py, binary_sensor.py, switch.py, select.py, button.py, event.py
                     entity platforms — taken verbatim from Home Assistant core's snoo integration
+                    (event.py adds the "restart" event type core is missing)
 tools/
   snoo_cli.py       developer CLI for testing the client from a dev machine
 ```

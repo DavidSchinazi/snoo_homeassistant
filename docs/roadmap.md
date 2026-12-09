@@ -32,5 +32,8 @@ Goal: contribute local support to the official integration.
 - python-snoo 0.8.3 has no per-device unsubscribe, so the coordinator reaches
   into `Snoo._mqtt_callbacks` / `_mqtt_tasks` to stop one device's cloud
   subscription. A `stop_subscribe(device)` belongs in python-snoo.
+- **HA core `snoo` bug:** `event.py` leaves `"restart"` out of `event_types`, so
+  a SNOO's restart event raises `ValueError`. Fixed here; send the one-line fix
+  upstream on its own.
 - **Open:** decide the split between the two PRs and the interface python-snoo
   should expose for local control.

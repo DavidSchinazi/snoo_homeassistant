@@ -21,6 +21,11 @@ entity.py  sensor.py  binary_sensor.py  switch.py  select.py  button.py  event.p
 icons.json  quality_scale.yaml
 ```
 
+One exception, a core bug fix waiting to go upstream: `event.py` adds
+`"restart"` to the event types. python-snoo reports a rebooting SNOO as a
+`restart` event, which core's list leaves out (its translations already have
+it), so the entity raised `ValueError` instead of recording it.
+
 If a local feature seems to need an entity change, that's a signal to push the
 change upstream into core instead, or to absorb it in the transport layer below.
 

@@ -34,6 +34,8 @@ async def async_setup_entry(
                     "status_requested",
                     "sticky_white_noise_updated",
                     "config_change",
+                    # Not in core's list (a core bug): a rebooting SNOO sends it.
+                    "restart",
                 ],
             ),
         )
