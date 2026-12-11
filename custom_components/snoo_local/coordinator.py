@@ -397,6 +397,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         # time.monotonic() of the last cloud message and status request.
         self._last_cloud_message = 0.0
         self._last_status_request = 0.0
+        # True while the MQTT connection is being reopened.
+        self._cloud_restarting = False
         # time.monotonic() since updates have gone unconfirmed, and why.
         self._unhealthy_since: float | None = None
         self._unhealthy_reason = ""
@@ -512,15 +514,27 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         """
         if self._stop.is_set() or self.on_local:
             return
+        if self._cloud_restarting:
+            # Another check found the same problem: one reconnect is enough.
+            _LOGGER.debug(
+                "SNOO %s already reconnecting the cloud channel (also: %s)",
+                self.instance_name,
+                reason,
+            )
+            return
         _LOGGER.log(
             level, "SNOO %s reconnecting the cloud channel: %s", self.instance_name, reason
         )
-        task = self._stop_cloud_subscription()
-        if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
-        if self._stop.is_set() or self.on_local:
-            return
-        self.cloud.start_subscribe(self.device, self._on_cloud_data)
+        self._cloud_restarting = True
+        try:
+            task = self._stop_cloud_subscription()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+            if self._stop.is_set() or self.on_local:
+                return
+            self.cloud.start_subscribe(self.device, self._on_cloud_data)
+        finally:
+            self._cloud_restarting = False
 
     async def _async_cloud_tokens_refreshed(self) -> None:
         """Reconnect the cloud subscription with the new token.
@@ -796,6 +810,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         The status is asked for every 15 minutes, or every minute while
         updates are unconfirmed, so a recovery shows up quickly.
         """
+        if self._cloud_restarting:
+            return  # a reconnect is under way
         task = getattr(self.cloud, "_mqtt_tasks", {}).get(self.device.serialNumber)
         if task is None or task.done():
             reason = "the MQTT connection closed"

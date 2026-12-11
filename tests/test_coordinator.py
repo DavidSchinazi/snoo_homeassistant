@@ -422,6 +422,7 @@ def _bare_coordinator(client: _ScriptedClient) -> SnooCoordinator:
     coordinator._token_refresh_unsub = None
     coordinator._last_cloud_message = 0.0
     coordinator._last_status_request = 0.0
+    coordinator._cloud_restarting = False
     coordinator._auth = None
     coordinator.updates = []
     coordinator.errors = []
@@ -1086,6 +1087,25 @@ def test_unconfirmed_updates_ask_the_cloud_every_minute(monkeypatch) -> None:  #
 
     asyncio.run(run())
     assert cloud.status_requests == 1
+
+
+def test_a_missed_answer_and_the_health_check_reconnect_once(monkeypatch) -> None:  # noqa: ANN001
+    # Both fire together when the status request was sent by a health check:
+    # the second must not reopen the connection the first is reopening.
+    coordinator, cloud, _ = _cloud(monkeypatch)
+
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        # A real task, as python-snoo's: cancelling it takes a loop turn.
+        serial = coordinator.device.serialNumber
+        cloud._mqtt_tasks[serial] = asyncio.create_task(asyncio.sleep(3600))
+        await asyncio.gather(
+            coordinator._async_check_cloud_answer(coord_mod.time.monotonic()),
+            coordinator._async_check_cloud(),
+        )
+
+    asyncio.run(run())
+    assert cloud.subscribes == 2
 
 
 def test_a_closed_connection_counts_as_a_problem(monkeypatch) -> None:  # noqa: ANN001
