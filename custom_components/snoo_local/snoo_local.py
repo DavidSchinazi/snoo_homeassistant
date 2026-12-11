@@ -61,7 +61,15 @@ LEVELS: dict[str, str] = {
 
 
 class SnooAuthError(Exception):
-    """Cloud authentication failed (bad credentials, MFA, expired refresh)."""
+    """Cloud authentication failed (bad credentials, MFA, expired refresh).
+
+    ``status`` is the HTTP status when the cloud answered with an error, else
+    ``None`` (e.g. it could not be reached).
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class SnooLocalError(Exception):
@@ -258,7 +266,7 @@ def fetch_devices(id_token: str) -> list[SnooDevice]:
             data = json.load(resp)
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:200].decode(errors="replace")
-        raise SnooAuthError(f"Device list {exc.code}: {detail}") from exc
+        raise SnooAuthError(f"Device list {exc.code}: {detail}", exc.code) from exc
     except OSError as exc:
         raise SnooAuthError(f"Cannot reach Happiest Baby API: {exc}") from exc
     return parse_devices(data)

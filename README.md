@@ -56,6 +56,25 @@ use.
 | **Local** (device HTTPS on `:8443`) | Every read/command, when reachable | `GET /state` is a Server-Sent-Events stream; `POST /command` runs the device's local command allowlist. Before the local token is sent, the device's TLS public key is checked against the cloud's `certFp` (a SHA-256 of the key, not of the whole cert), so the token never reaches an impostor on the LAN. The device's address is resolved from its mDNS name at runtime (no static IP is stored), so a DHCP lease change heals itself. |
 | **Cloud fallback** (`python-snoo`) | A device not reachable on the LAN | Live state and commands go through the Happiest Baby cloud via [`python-snoo`](https://github.com/Lash-L/python-snoo) — an MQTT-over-WebSocket subscription for state, published commands over the same connection. |
 
+**Keeping updates flowing.** A channel can stop delivering without raising an
+error, and for a SNOO that is the failure that matters most, so each one is
+checked on a timer:
+
+- **Cloud sign-in.** The integration refreshes the Cognito tokens itself,
+  shortly before they expire, instead of relying on `python-snoo`'s timer (which
+  stops for good after a single failed refresh). A failed refresh is retried
+  with backoff (30 s up to every 5 min, forever); a refused refresh token
+  triggers a fresh sign-in with the stored password. A device list the cloud
+  refuses (401/403) refreshes the sign-in and is tried once more.
+- **LAN.** Every minute the state is read on a connection of its own and
+  compared with what the `/state` stream delivered (ignoring countdowns). A
+  failed read, or a change the stream never delivered, restarts the stream; a
+  device that is really gone then fails its reconnects and moves to the cloud.
+- **Cloud.** Every minute the MQTT connection is checked (locally, no traffic)
+  and reopened if it closed; every 15 minutes the device is asked for its
+  status, and the connection is reopened if no answer comes within 60 s. It is
+  also reopened after every token refresh, with the new token.
+
 The local path is **dependency-free** (Python standard library only). The cloud
 fallback uses `python-snoo`, declared as a requirement; Home Assistant installs
 it automatically on first setup, and if you already run the official Snoo
@@ -188,6 +207,12 @@ What to look for:
   INFO.
 - **The scheduled token refresh** logs `next local token refresh in … h` and,
   when it runs, the old and new tokens with their expiries.
+- **The health checks** log at WARNING when they act: `LAN state poll failed
+  (…); restarting the state stream`, `LAN state stream missed an update (stream
+  has …, device reports …); restarting the stream`, and `reconnecting the cloud
+  channel: …` with the reason. A failed cloud sign-in refresh logs `cloud token
+  refresh failed (attempt N): …; retrying in … s`; a successful one logs at
+  INFO.
 
 ## Repository layout
 
@@ -196,7 +221,9 @@ custom_components/snoo_local/
   __init__.py       setup/unload of a config entry; LAN-or-cloud per device
   config_flow.py    account sign-in (stores username/password) + reauth + zeroconf
   coordinator.py    push coordinator: LAN SSE reader thread or cloud; local/cloud command
-                    adapters (failure logging, retry); scheduled local-token refresh
+                    adapters (failure logging, retry); scheduled local-token refresh;
+                    health checks that reconnect a channel that stops delivering
+  cloud_auth.py     keeps the cloud sign-in fresh (replaces python-snoo's refresh timer)
   discovery.py      resolve a device's LAN address from its mDNS name
   snoo_local.py     vendored, dependency-free local SNOO client (cloud auth + local API)
   const.py          domain

@@ -6,8 +6,12 @@ endpoint and sends commands straight to it on the LAN; otherwise it falls back
 to the cloud (``python-snoo`` over MQTT). The choice is revisited while running:
 a LAN channel that keeps failing to reconnect switches to the cloud, and a
 device on the cloud is probed on the LAN periodically and switches back once it
-answers. Either way the coordinator's data is a
-:class:`SnooData` and commands go through an object with ``python-snoo``'s
+answers. Each channel is also checked on a timer, so one that stops delivering
+without raising an error is noticed and reconnected: the LAN state is read on a
+connection of its own every minute and compared with what the stream
+delivered, and on the cloud the MQTT connection is reopened if it closes and
+the device is asked for its status every 15 minutes. Either way the
+coordinator's data is a :class:`SnooData` and commands go through an object with ``python-snoo``'s
 command interface, so the entity platforms need no knowledge of which channel is
 in use.
 """
@@ -31,8 +35,10 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import logging
 
+from .cloud_auth import SnooCloudAuth
 from .discovery import async_resolve_host
 from .snoo_local import (
+    SnooAuthError,
     SnooLocalDevice,
     SnooLocalError,
     SnooLocalNoStateError,
@@ -60,6 +66,20 @@ TOKEN_REFETCH_TIMEOUT = 30.0
 # While a device that has local credentials is on the cloud, how often to try
 # the LAN again.
 LAN_PROBE_INTERVAL = 300.0
+
+# How often the device's state is read on the LAN, on a connection of its own,
+# to check that the /state stream is still delivering.
+LAN_POLL_INTERVAL = 60.0
+# When a poll disagrees with what the stream delivered, how long to give the
+# stream to catch up (the update may be in flight) before restarting it.
+STREAM_CATCHUP_DELAY = 3.0
+
+# While on the cloud: how often to check that the MQTT connection is still
+# open (a local check, no traffic), how often to ask the device for its
+# status, and how long to wait for the answer before reconnecting.
+CLOUD_CONNECTION_CHECK_INTERVAL = 60.0
+CLOUD_STATUS_INTERVAL = 15 * 60.0
+CLOUD_STATUS_TIMEOUT = 60.0
 
 # The local token is re-fetched from the cloud ahead of its expiry, after half
 # of its remaining validity, but never more often than this (so a token close
@@ -99,6 +119,31 @@ def token_refresh_delay(expiry: str | int | None, now: float) -> float:
     if expires_at is None:
         return DEFAULT_TOKEN_REFRESH_INTERVAL
     return max(MIN_TOKEN_REFRESH_INTERVAL, (expires_at - now) / 2)
+
+
+def state_summary(data: SnooData) -> tuple[Any, ...]:
+    """The parts of a state that only change when the device sends an update.
+
+    Leaves out the countdowns (``time_left``, ``since_session_start_ms``), the
+    event that caused the message, its time and the signal strength, which
+    differ between two reads of an unchanged device.
+    """
+    machine = data.state_machine
+    return (
+        machine.state,
+        machine.level,
+        machine.hold,
+        machine.sticky_white_noise,
+        machine.weaning,
+        machine.audio,
+        str(machine.is_active_session).lower(),
+        machine.session_id,
+        machine.up_transition,
+        machine.down_transition,
+        data.left_safety_clip,
+        data.right_safety_clip,
+        data.system_state,
+    )
 
 
 def _describe(call: Any) -> str:
@@ -292,6 +337,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         device: SnooDevice,
         snoo: Snoo,
         local: tuple[str, str, str] | None = None,
+        auth: SnooCloudAuth | None = None,
     ) -> None:
         """Set up Snoo Coordinator.
 
@@ -299,7 +345,9 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         ``localConnection`` block when the SNOO can be driven over the LAN, or
         ``None`` to use the cloud. ``snoo`` is the shared cloud client, kept for
         the cloud channel and for disconnecting on unload even when this device
-        ends up local.
+        ends up local. ``auth`` keeps the cloud client's tokens fresh; the
+        coordinator asks it for a refresh when the cloud refuses a token, and
+        reconnects its cloud subscription after every refresh.
         """
         super().__init__(
             hass,
@@ -335,7 +383,22 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             )
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        # Set to make the reader thread drop its connection and reconnect.
+        self._stream_restart = threading.Event()
         self._lan_probe_unsub: CALLBACK_TYPE | None = None
+        self._health_unsub: CALLBACK_TYPE | None = None
+        self._cloud_status_unsub: CALLBACK_TYPE | None = None
+        # time.monotonic() of the last cloud message and status request.
+        self._last_cloud_message = 0.0
+        self._last_status_request = 0.0
+        self._auth = auth
+        if auth is not None:
+            auth.add_listener(self._async_cloud_tokens_refreshed)
+
+    @property
+    def on_local(self) -> bool:
+        """Whether the device is on the LAN channel."""
+        return isinstance(self.snoo, SnooLocalCommands)
 
     async def setup(self) -> None:
         """Bring up the LAN channel if possible, else the cloud channel.
@@ -350,7 +413,11 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                 "cloud channel",
                 self.instance_name,
             )
-            await self._setup_cloud()
+            try:
+                await self._setup_cloud()
+            except BaseException:
+                self._cancel_timers()
+                raise
             return
         # Keep the local token fresh whichever channel is in use, so a device
         # on the cloud can come back to the LAN with a valid token.
@@ -373,37 +440,91 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         try:
             await self._setup_cloud()
         except BaseException:
-            # Setup fails as a whole; don't leave the refresh timer behind.
-            if self._token_refresh_unsub is not None:
-                self._token_refresh_unsub()
-                self._token_refresh_unsub = None
+            # Setup fails as a whole; don't leave the timers behind.
+            self._cancel_timers()
             raise
         self._schedule_lan_probe()
 
     async def _setup_cloud(self) -> None:
         """Subscribe over the cloud (``python-snoo`` over MQTT)."""
         self.snoo = SnooCloudCommands(self.cloud)
-        self.cloud.start_subscribe(self.device, self.async_set_updated_data)
+        # Watch the connection from now on, even if the first status request
+        # below fails.
+        self._schedule_health_check(CLOUD_CONNECTION_CHECK_INTERVAL)
+        self.cloud.start_subscribe(self.device, self._on_cloud_data)
         # After we subscribe - get the status so that we have something to start
-        # with. We only need to do this once. The device will auto update otherwise.
+        # with. The device will auto update otherwise.
+        self._last_status_request = time.monotonic()
         await self.cloud.get_status(self.device)
         _LOGGER.info(
             "SNOO %s using the cloud channel", self.instance_name
         )
 
-    def _stop_cloud_subscription(self) -> None:
+    def _stop_cloud_subscription(self) -> asyncio.Task | None:
         """Stop this device's cloud MQTT subscription, leaving the client up.
 
         python-snoo 0.8.3 has no per-device unsubscribe. ``start_subscribe``
         keeps the task in ``_mqtt_tasks`` and the callback in
         ``_mqtt_callbacks``, which its token reauthorization re-subscribes
-        from, so drop the callback first and then cancel the task.
+        from, so drop the callback first and then cancel the task, which is
+        returned so a caller can wait for it to finish.
         """
         serial = self.device.serialNumber
         getattr(self.cloud, "_mqtt_callbacks", {}).pop(serial, None)
         task = getattr(self.cloud, "_mqtt_tasks", {}).pop(serial, None)
         if task is not None:
             task.cancel()
+        if self._cloud_status_unsub is not None:
+            self._cloud_status_unsub()
+            self._cloud_status_unsub = None
+        return task
+
+    @callback
+    def _on_cloud_data(self, data: SnooData) -> None:
+        """python-snoo's subscription callback: note the time, pass it on."""
+        self._last_cloud_message = time.monotonic()
+        self.async_set_updated_data(data)
+
+    async def _async_restart_cloud_subscription(
+        self, reason: str, level: int = logging.WARNING
+    ) -> None:
+        """Close this device's MQTT connection and open a new one.
+
+        The new connection uses the client's current token. The old task is
+        awaited first: python-snoo removes the device's client from its map
+        when a connection ends, which would otherwise remove the new one.
+        """
+        if self._stop.is_set() or self.on_local:
+            return
+        _LOGGER.log(
+            level, "SNOO %s reconnecting the cloud channel: %s", self.instance_name, reason
+        )
+        task = self._stop_cloud_subscription()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        if self._stop.is_set() or self.on_local:
+            return
+        self.cloud.start_subscribe(self.device, self._on_cloud_data)
+        self._last_status_request = time.monotonic()
+        try:
+            await self.cloud.get_status(self.device)
+        except Exception as err:  # noqa: BLE001 - the next check tries again
+            _LOGGER.warning(
+                "SNOO %s status request after reconnecting failed: %s: %s",
+                self.instance_name,
+                type(err).__name__,
+                err.__cause__ or err,
+            )
+
+    async def _async_cloud_tokens_refreshed(self) -> None:
+        """Reconnect the cloud subscription with the new token.
+
+        As python-snoo's own refresh did: the open connection keeps the token
+        it was opened with.
+        """
+        await self._async_restart_cloud_subscription(
+            "new cloud token", level=logging.INFO
+        )
 
     async def _setup_local(self) -> None:
         """Resolve the device over mDNS, seed state, and start the LAN reader."""
@@ -420,6 +541,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self.snoo = SnooLocalCommands(
             self.hass, self._local_client, self._async_refetch_local_token
         )
+        self._stream_restart.clear()
+        self._schedule_health_check(LAN_POLL_INTERVAL)
         self._thread = threading.Thread(
             target=self._run_stream,
             name=f"snoo_local_{self.device_unique_id}",
@@ -527,12 +650,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         """
         assert self._local_client is not None
         async with self._token_lock:
-            tokens = self.cloud.tokens
-            if tokens is None:
-                raise SnooLocalError("no cloud tokens to fetch the local token with")
-            devices = await self.hass.async_add_executor_job(
-                fetch_devices, tokens.aws_id
-            )
+            devices = await self._async_fetch_devices()
             for device in devices:
                 if device.serial == self.device_unique_id:
                     break
@@ -558,6 +676,138 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             if device.cert_fp:
                 self._local_client.cert_fp = device.cert_fp
         self._schedule_token_refresh()
+
+    async def _async_fetch_devices(self) -> list[Any]:
+        """Read the account's devices, refreshing the cloud sign-in if refused."""
+        tokens = self.cloud.tokens
+        if tokens is None:
+            raise SnooLocalError("no cloud tokens to fetch the local token with")
+        try:
+            return await self.hass.async_add_executor_job(
+                fetch_devices, tokens.aws_id
+            )
+        except SnooAuthError as err:
+            if self._auth is None or err.status not in (401, 403):
+                raise
+            _LOGGER.warning(
+                "SNOO %s device list refused (%s); refreshing the cloud sign-in "
+                "and trying again",
+                self.instance_name,
+                err,
+            )
+        await self._auth.async_refresh("device list refused")
+        return await self.hass.async_add_executor_job(
+            fetch_devices, self.cloud.tokens.aws_id
+        )
+
+    # -- Health checks: notice a channel that stops delivering ---------------
+
+    def _schedule_health_check(self, delay: float) -> None:
+        """(Re)arm the timer that checks the current channel."""
+        if self._health_unsub is not None:
+            self._health_unsub()
+            self._health_unsub = None
+        if self._stop.is_set():
+            return
+        self._health_unsub = async_call_later(
+            self.hass, delay, self._async_health_check_due
+        )
+
+    async def _async_health_check_due(self, _now: Any) -> None:
+        """Timer callback: check whichever channel is in use."""
+        self._health_unsub = None
+        if self._stop.is_set():
+            return
+        on_local = self.on_local
+        try:
+            if on_local:
+                await self._async_check_lan()
+            else:
+                await self._async_check_cloud()
+        except Exception:  # noqa: BLE001 - keep checking
+            _LOGGER.exception("SNOO %s health check failed", self.instance_name)
+        # A channel switch during the check has already rearmed the timer.
+        if self._health_unsub is None and on_local == self.on_local:
+            self._schedule_health_check(
+                LAN_POLL_INTERVAL if on_local else CLOUD_CONNECTION_CHECK_INTERVAL
+            )
+
+    async def _async_check_lan(self) -> None:
+        """Read the state on a connection of its own; compare with the stream.
+
+        A poll that fails, or that shows a state the stream never delivered,
+        restarts the stream. A restart costs one reconnect, and a device that
+        is really gone then fails the reconnects and moves to the cloud as
+        usual.
+        """
+        assert self._local_client is not None
+        before = self.data
+        try:
+            raw = await self.hass.async_add_executor_job(self._local_client.get_state)
+            polled = SnooData.from_dict(raw)
+        except Exception as err:  # noqa: BLE001 - any failure restarts the stream
+            _LOGGER.warning(
+                "SNOO %s LAN state poll failed (%s: %s); restarting the state "
+                "stream",
+                self.instance_name,
+                type(err).__name__,
+                err,
+            )
+            self._stream_restart.set()
+            return
+        if before is not None and state_summary(polled) == state_summary(before):
+            return
+        # The stream may be delivering this very change: give it a moment.
+        await asyncio.sleep(STREAM_CATCHUP_DELAY)
+        if self._stop.is_set() or not self.on_local or self.data is not before:
+            # The stream delivered something since the poll: it is alive.
+            return
+        _LOGGER.warning(
+            "SNOO %s LAN state stream missed an update (stream has %s, device "
+            "reports %s); restarting the stream",
+            self.instance_name,
+            before.state_machine.state.name if before is not None else None,
+            polled.state_machine.state.name,
+        )
+        self.async_set_updated_data(polled)
+        self._stream_restart.set()
+
+    async def _async_check_cloud(self) -> None:
+        """Reopen a closed MQTT connection; ask for the status every 15 min."""
+        task = getattr(self.cloud, "_mqtt_tasks", {}).get(self.device.serialNumber)
+        if task is None or task.done():
+            await self._async_restart_cloud_subscription("the MQTT connection closed")
+            return
+        now = time.monotonic()
+        if now - self._last_status_request < CLOUD_STATUS_INTERVAL:
+            return
+        self._last_status_request = now
+        try:
+            await self.cloud.get_status(self.device)
+        except Exception as err:  # noqa: BLE001 - reconnect on any failure
+            await self._async_restart_cloud_subscription(
+                f"status request failed: {type(err).__name__}: "
+                f"{err.__cause__ or err}"
+            )
+            return
+
+        async def answer_due(_now: Any) -> None:
+            self._cloud_status_unsub = None
+            await self._async_check_cloud_answer(now)
+
+        self._cloud_status_unsub = async_call_later(
+            self.hass, CLOUD_STATUS_TIMEOUT, answer_due
+        )
+
+    async def _async_check_cloud_answer(self, asked: float) -> None:
+        """Reconnect if nothing arrived since the status request at ``asked``."""
+        if self._stop.is_set() or self.on_local:
+            return
+        if self._last_cloud_message >= asked:
+            return
+        await self._async_restart_cloud_subscription(
+            f"no answer to a status request in {CLOUD_STATUS_TIMEOUT:.0f} s"
+        )
 
     def _schedule_token_refresh(self, delay: float | None = None) -> None:
         """(Re)arm the local-token pre-fetch timer."""
@@ -623,13 +873,15 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         # is re-fetched once per run of failures before giving up on the LAN.
         token_refetched = False
         while not self._stop.is_set():
+            self._stream_restart.clear()
             # Re-resolve first so a DHCP change is picked up on reconnect.
             self._resolve_host_blocking()
             got_event = False
             last_error: BaseException | None = None
             try:
                 for raw in self._local_client.stream_state(
-                    should_stop=self._stop.is_set
+                    should_stop=lambda: self._stop.is_set()
+                    or self._stream_restart.is_set()
                 ):
                     if self._stop.is_set():
                         break
@@ -702,12 +954,20 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
     async def async_shutdown(self) -> None:
         """Stop the LAN reader (if any), then tear the coordinator down."""
         self._stop.set()
-        if self._token_refresh_unsub is not None:
-            self._token_refresh_unsub()
-            self._token_refresh_unsub = None
-        if self._lan_probe_unsub is not None:
-            self._lan_probe_unsub()
-            self._lan_probe_unsub = None
+        self._cancel_timers()
         if self._thread is not None:
             await self.hass.async_add_executor_job(self._thread.join, 5.0)
         await super().async_shutdown()
+
+    def _cancel_timers(self) -> None:
+        """Cancel every timer this coordinator may have armed."""
+        for name in (
+            "_token_refresh_unsub",
+            "_lan_probe_unsub",
+            "_health_unsub",
+            "_cloud_status_unsub",
+        ):
+            unsub = getattr(self, name, None)
+            if unsub is not None:
+                unsub()
+                setattr(self, name, None)

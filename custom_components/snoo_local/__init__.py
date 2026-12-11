@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .cloud_auth import SnooCloudAuth
 from .const import DOMAIN
 from .coordinator import SnooConfigEntry, SnooCoordinator
 from .snoo_local import SnooAuthError, fetch_devices, token_fingerprint
@@ -73,14 +74,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: SnooConfigEntry) -> None
         clientsession=async_get_clientsession(hass),
     )
 
+    # Signs in and keeps the cloud tokens fresh (python-snoo's own refresh
+    # stops for good after a single failure).
+    auth = SnooCloudAuth(hass, entry, snoo)
     try:
-        tokens = await snoo.authorize()
+        tokens = await auth.async_authorize()
     except InvalidSnooAuth as ex:
         raise ConfigEntryAuthFailed(
             translation_domain=DOMAIN, translation_key="invalid_auth"
         ) from ex
     except SnooAuthException as ex:
         raise ConfigEntryNotReady from ex
+    entry.async_on_unload(auth.stop)
     _LOGGER.debug(
         "Snoo cloud authorized for %s: snoo token %s, AWS id %s, access %s, "
         "refresh %s",
@@ -99,7 +104,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: SnooConfigEntry) -> None
     tasks = []
     for device in devices:
         coordinator = SnooCoordinator(
-            hass, entry, device, snoo, local=local_tokens.get(device.serialNumber)
+            hass,
+            entry,
+            device,
+            snoo,
+            local=local_tokens.get(device.serialNumber),
+            auth=auth,
         )
         coordinators[device.serialNumber] = coordinator
         tasks.append(coordinator.setup())

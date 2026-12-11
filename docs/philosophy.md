@@ -36,9 +36,12 @@ Only these files differ from core, and they hold 100% of the local logic:
 - `snoo_local.py` — vendored, **stdlib-only** client for the device's on-device
   HTTPS API (cloud auth to mint the token + the local `/state`/`/command`).
 - `discovery.py` — resolve the device's LAN address from its mDNS name.
+- `cloud_auth.py` — keeps the cloud sign-in fresh. python-snoo 0.8.3 stops
+  refreshing for good after one failed refresh; the fix belongs upstream.
 - `coordinator.py` — core's `SnooCoordinator`, extended to stream the LAN
   `/state`, to swap in a local command object, and to keep the local token
-  fresh (scheduled refresh, plus a retry when a command fails).
+  fresh (scheduled refresh, plus a retry when a command fails), and to check
+  each channel on a timer and reconnect one that stops delivering.
 - `__init__.py` — core's setup, plus a best-effort fetch of each device's
   `localConnection` token.
 - `config_flow.py` — core's flow, plus a `zeroconf` discovery step.

@@ -414,8 +414,15 @@ def _bare_coordinator(client: _ScriptedClient) -> SnooCoordinator:
     coordinator.device_unique_id = _FakeDevice.serialNumber
     coordinator._local_client = client
     coordinator._stop = threading.Event()
+    coordinator._stream_restart = threading.Event()
     coordinator._thread = None
     coordinator._lan_probe_unsub = None
+    coordinator._health_unsub = None
+    coordinator._cloud_status_unsub = None
+    coordinator._token_refresh_unsub = None
+    coordinator._last_cloud_message = 0.0
+    coordinator._last_status_request = 0.0
+    coordinator._auth = None
     coordinator.updates = []
     coordinator.errors = []
     coordinator.switches = []
@@ -722,6 +729,14 @@ def _with_real_loop(coordinator: SnooCoordinator, refetch) -> asyncio.AbstractEv
     return loop
 
 
+def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Stop the background loop and close it (an unclosed one errors at GC)."""
+    loop.call_soon_threadsafe(loop.stop)
+    while loop.is_running():
+        pass
+    loop.close()
+
+
 def test_thread_refetch_reports_a_changed_token() -> None:
     client = _ScriptedClient([])
     coordinator = _bare_coordinator(client)
@@ -734,7 +749,7 @@ def test_thread_refetch_reports_a_changed_token() -> None:
         assert coordinator._refetch_token_from_thread() is True
         assert coordinator._refetch_token_from_thread() is False  # unchanged now
     finally:
-        loop.call_soon_threadsafe(loop.stop)
+        _close_loop(loop)
 
 
 def test_thread_refetch_failure_counts_as_unchanged() -> None:
@@ -747,4 +762,305 @@ def test_thread_refetch_failure_counts_as_unchanged() -> None:
     try:
         assert coordinator._refetch_token_from_thread() is False
     finally:
-        loop.call_soon_threadsafe(loop.stop)
+        _close_loop(loop)
+
+
+# -- Health checks ------------------------------------------------------------
+
+import copy  # noqa: E402
+
+from custom_components.snoo_local.coordinator import (  # noqa: E402
+    CLOUD_STATUS_INTERVAL,
+    state_summary,
+)
+from custom_components.snoo_local.snoo_local import SnooAuthError  # noqa: E402
+
+
+def _state(**machine) -> dict:  # noqa: ANN003
+    raw = copy.deepcopy(REAL_LOCAL_STATE)
+    raw["state_machine"].update(machine)
+    return raw
+
+
+def test_summary_ignores_countdowns_and_the_event() -> None:
+    a = SnooData.from_dict(_state(time_left=120, since_session_start_ms=5))
+    b_raw = _state(time_left=60, since_session_start_ms=65000)
+    b_raw.update(event="timer", event_time_ms=1, rx_signal={"rssi": -80, "strength": 20})
+    assert state_summary(a) == state_summary(SnooData.from_dict(b_raw))
+
+
+def test_summary_sees_a_new_state_and_a_clip() -> None:
+    base = SnooData.from_dict(REAL_LOCAL_STATE)
+    assert state_summary(base) != state_summary(
+        SnooData.from_dict(_state(state="LEVEL2", up_transition="LEVEL3"))
+    )
+    clipped = copy.deepcopy(REAL_LOCAL_STATE)
+    clipped["left_safety_clip"] = 0
+    assert state_summary(base) != state_summary(SnooData.from_dict(clipped))
+
+
+@pytest.fixture
+def no_catchup(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(coord_mod, "STREAM_CATCHUP_DELAY", 0)
+
+
+def _lan(client: _ScriptedClient, data: dict | None) -> SnooCoordinator:
+    coordinator = _bare_coordinator(client)
+    coordinator.snoo = SnooLocalCommands(_FakeHass(), client)
+    coordinator.data = SnooData.from_dict(data) if data is not None else None
+
+    def set_data(new) -> None:  # noqa: ANN001
+        coordinator.updates.append(new)
+        coordinator.data = new
+
+    coordinator.async_set_updated_data = set_data
+    return coordinator
+
+
+def test_lan_poll_matching_the_stream_does_nothing(no_catchup) -> None:  # noqa: ANN001
+    client = _ScriptedClient([])
+    client.state = _state(time_left=30)  # only a countdown moved
+    coordinator = _lan(client, REAL_LOCAL_STATE)
+    asyncio.run(coordinator._async_check_lan())
+    assert coordinator.updates == []
+    assert not coordinator._stream_restart.is_set()
+
+
+def test_lan_poll_that_finds_a_missed_update_restarts_the_stream(no_catchup, caplog) -> None:  # noqa: ANN001
+    client = _ScriptedClient([])
+    client.state = _state(state="LEVEL1", up_transition="LEVEL2", down_transition="BASELINE")
+    coordinator = _lan(client, REAL_LOCAL_STATE)
+    asyncio.run(coordinator._async_check_lan())
+    assert [u.state_machine.state.name for u in coordinator.updates] == ["level1"]
+    assert coordinator._stream_restart.is_set()
+    assert "stream missed an update (stream has stop, device reports level1)" in caplog.text
+
+
+def test_lan_poll_gives_a_live_stream_time_to_catch_up(monkeypatch) -> None:  # noqa: ANN001
+    client = _ScriptedClient([])
+    client.state = _state(state="LEVEL1", up_transition="LEVEL2", down_transition="BASELINE")
+    coordinator = _lan(client, REAL_LOCAL_STATE)
+    streamed = SnooData.from_dict(client.state)
+
+    async def stream_delivers(_delay) -> None:  # noqa: ANN001
+        coordinator.data = streamed  # the stream's own event lands meanwhile
+
+    monkeypatch.setattr(coord_mod.asyncio, "sleep", stream_delivers)
+    asyncio.run(coordinator._async_check_lan())
+    assert coordinator.updates == []
+    assert not coordinator._stream_restart.is_set()
+
+
+def test_lan_poll_failure_restarts_the_stream(caplog) -> None:  # noqa: ANN001
+    client = _ScriptedClient([])
+    client.state = TimeoutError("timed out")
+    coordinator = _lan(client, REAL_LOCAL_STATE)
+    asyncio.run(coordinator._async_check_lan())
+    assert coordinator._stream_restart.is_set()
+    assert "LAN state poll failed (TimeoutError: timed out)" in caplog.text
+
+
+class _StoppableClient(_ScriptedClient):
+    """Streams one state, then idles until told to stop."""
+
+    def stream_state(self, should_stop=None):  # noqa: ANN001
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        yield from step
+        while not should_stop():
+            pass
+
+
+def test_a_restart_request_reconnects_the_stream() -> None:
+    client = _StoppableClient([[REAL_LOCAL_STATE], [REAL_LOCAL_STATE]])
+    coordinator = _bare_coordinator(client)
+    thread = threading.Thread(target=coordinator._run_stream, daemon=True)
+    thread.start()
+    while len(coordinator.updates) < 1:
+        pass
+    coordinator._stream_restart.set()
+    while len(coordinator.updates) < 2:
+        pass
+    coordinator._stop.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert client.script == []
+    assert coordinator.switches == []
+
+
+class _HealthCloud(_FakeCloud):
+    """A cloud client with python-snoo's subscription bookkeeping."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mqtt_tasks: dict = {}
+        self._mqtt_callbacks: dict = {}
+        self.subscribes = 0
+        self.status_requests = 0
+        self.status_error: BaseException | None = None
+
+    def start_subscribe(self, device, function) -> None:  # noqa: ANN001
+        self.subscribes += 1
+        self._mqtt_callbacks[device.serialNumber] = (device, function)
+        self._mqtt_tasks[device.serialNumber] = asyncio.get_running_loop().create_future()
+
+    async def get_status(self, device) -> None:  # noqa: ANN001
+        self.status_requests += 1
+        if self.status_error is not None:
+            raise SnooCommandException from self.status_error
+
+
+def _cloud(monkeypatch) -> tuple[SnooCoordinator, _HealthCloud, list]:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    cloud = _HealthCloud()
+    coordinator.cloud = cloud
+    coordinator.snoo = SnooCloudCommands(cloud)
+    timers: list = []
+
+    def fake_call_later(hass, delay, action):  # noqa: ANN001
+        timers.append((delay, action))
+        return lambda: None
+
+    monkeypatch.setattr(coord_mod, "async_call_later", fake_call_later)
+    return coordinator, cloud, timers
+
+
+def test_a_closed_mqtt_connection_is_reopened(monkeypatch, caplog) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+    asyncio.run(coordinator._async_check_cloud())  # no task at all
+    assert cloud.subscribes == 1
+    assert cloud.status_requests == 1
+    assert "reconnecting the cloud channel: the MQTT connection closed" in caplog.text
+
+
+def test_no_status_request_before_the_interval(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, timers = _cloud(monkeypatch)
+
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        coordinator._last_status_request = coord_mod.time.monotonic()
+        await coordinator._async_check_cloud()
+
+    asyncio.run(run())
+    assert cloud.status_requests == 0
+    assert timers == []
+
+
+def _due_check(coordinator, cloud, answer: bool) -> None:  # noqa: ANN001
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        coordinator._last_status_request = (
+            coord_mod.time.monotonic() - CLOUD_STATUS_INTERVAL - 1
+        )
+        await coordinator._async_check_cloud()
+        if answer:
+            coordinator._on_cloud_data(SnooData.from_dict(REAL_LOCAL_STATE))
+        _, action = coordinator.timers[-1]
+        await action(None)
+
+    asyncio.run(run())
+
+
+def test_a_status_request_with_an_answer_keeps_the_connection(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, timers = _cloud(monkeypatch)
+    coordinator.timers = timers
+    _due_check(coordinator, cloud, answer=True)
+    assert cloud.status_requests == 1
+    assert cloud.subscribes == 1  # the one made by the test
+    assert len(coordinator.updates) == 1
+
+
+def test_a_status_request_without_an_answer_reconnects(monkeypatch, caplog) -> None:  # noqa: ANN001
+    coordinator, cloud, timers = _cloud(monkeypatch)
+    coordinator.timers = timers
+    _due_check(coordinator, cloud, answer=False)
+    assert cloud.subscribes == 2
+    assert cloud.status_requests == 2  # the check's and the reconnect's
+    assert "no answer to a status request in 60 s" in caplog.text
+
+
+def test_a_failed_status_request_reconnects(monkeypatch, caplog) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+    cloud.status_error = TimeoutError("client not connected")
+
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        coordinator._last_status_request = (
+            coord_mod.time.monotonic() - CLOUD_STATUS_INTERVAL - 1
+        )
+        await coordinator._async_check_cloud()
+
+    asyncio.run(run())
+    assert cloud.subscribes == 2
+    assert "status request failed: SnooCommandException: client not connected" in caplog.text
+
+
+def test_new_cloud_tokens_reconnect_a_cloud_device(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        old = cloud._mqtt_tasks[coordinator.device.serialNumber]
+        await coordinator._async_cloud_tokens_refreshed()
+        assert old.cancelled()
+
+    asyncio.run(run())
+    assert cloud.subscribes == 2
+
+
+def test_new_cloud_tokens_leave_a_lan_device_alone(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+    coordinator.snoo = SnooLocalCommands(_FakeHass(), coordinator._local_client)
+    asyncio.run(coordinator._async_cloud_tokens_refreshed())
+    assert cloud.subscribes == 0
+
+
+# -- A refused device list refreshes the cloud sign-in ------------------------
+
+
+class _FakeAuth:
+    def __init__(self, cloud) -> None:  # noqa: ANN001
+        self.cloud = cloud
+        self.refreshes = 0
+
+    async def async_refresh(self, reason: str) -> None:
+        self.refreshes += 1
+        self.cloud.tokens.aws_id = "fresh-id-token"
+
+
+def _fetching(monkeypatch, answers: list) -> tuple[SnooCoordinator, list[str]]:  # noqa: ANN001
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    coordinator.cloud = _FakeCloud()
+    coordinator.cloud.tokens.aws_id = "stale-id-token"
+    seen: list[str] = []
+
+    def fake_fetch(id_token: str) -> list:
+        seen.append(id_token)
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(coord_mod, "fetch_devices", fake_fetch)
+    return coordinator, seen
+
+
+def test_a_refused_device_list_refreshes_and_retries(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, seen = _fetching(
+        monkeypatch, [SnooAuthError("Device list 403", 403), ["device"]]
+    )
+    coordinator._auth = _FakeAuth(coordinator.cloud)
+    assert asyncio.run(coordinator._async_fetch_devices()) == ["device"]
+    assert seen == ["stale-id-token", "fresh-id-token"]
+    assert coordinator._auth.refreshes == 1
+
+
+def test_an_unreachable_cloud_does_not_refresh(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, seen = _fetching(
+        monkeypatch, [SnooAuthError("Cannot reach Happiest Baby API")]
+    )
+    coordinator._auth = _FakeAuth(coordinator.cloud)
+    with pytest.raises(SnooAuthError):
+        asyncio.run(coordinator._async_fetch_devices())
+    assert coordinator._auth.refreshes == 0
