@@ -81,6 +81,12 @@ CLOUD_CONNECTION_CHECK_INTERVAL = 60.0
 CLOUD_STATUS_INTERVAL = 15 * 60.0
 CLOUD_STATUS_TIMEOUT = 60.0
 
+# How long updates may go unconfirmed (stream errors, failed polls, cloud
+# status requests unanswered) before the device's entities are marked
+# unavailable. Short blips and a LAN-to-cloud switch (under a minute) stay
+# invisible; anything longer shows.
+UNAVAILABLE_GRACE = 120.0
+
 # The local token is re-fetched from the cloud ahead of its expiry, after half
 # of its remaining validity, but never more often than this (so a token close
 # to, or past, its expiry is re-fetched at most hourly).
@@ -391,6 +397,10 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         # time.monotonic() of the last cloud message and status request.
         self._last_cloud_message = 0.0
         self._last_status_request = 0.0
+        # time.monotonic() since updates have gone unconfirmed, and why.
+        self._unhealthy_since: float | None = None
+        self._unhealthy_reason = ""
+        self._unavailable_unsub: CALLBACK_TYPE | None = None
         self._auth = auth
         if auth is not None:
             auth.add_listener(self._async_cloud_tokens_refreshed)
@@ -454,8 +464,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self.cloud.start_subscribe(self.device, self._on_cloud_data)
         # After we subscribe - get the status so that we have something to start
         # with. The device will auto update otherwise.
-        self._last_status_request = time.monotonic()
-        await self.cloud.get_status(self.device)
+        await self._async_request_cloud_status(raise_errors=True)
         _LOGGER.info(
             "SNOO %s using the cloud channel", self.instance_name
         )
@@ -483,6 +492,13 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
     def _on_cloud_data(self, data: SnooData) -> None:
         """python-snoo's subscription callback: note the time, pass it on."""
         self._last_cloud_message = time.monotonic()
+        self._mark_healthy()
+        self.async_set_updated_data(data)
+
+    @callback
+    def _on_lan_data(self, data: SnooData) -> None:
+        """A state from the LAN (stream, poll or probe): pass it on."""
+        self._mark_healthy()
         self.async_set_updated_data(data)
 
     async def _async_restart_cloud_subscription(
@@ -505,16 +521,6 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         if self._stop.is_set() or self.on_local:
             return
         self.cloud.start_subscribe(self.device, self._on_cloud_data)
-        self._last_status_request = time.monotonic()
-        try:
-            await self.cloud.get_status(self.device)
-        except Exception as err:  # noqa: BLE001 - the next check tries again
-            _LOGGER.warning(
-                "SNOO %s status request after reconnecting failed: %s: %s",
-                self.instance_name,
-                type(err).__name__,
-                err.__cause__ or err,
-            )
 
     async def _async_cloud_tokens_refreshed(self) -> None:
         """Reconnect the cloud subscription with the new token.
@@ -522,16 +528,19 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         As python-snoo's own refresh did: the open connection keeps the token
         it was opened with.
         """
+        if self._stop.is_set() or self.on_local:
+            return
         await self._async_restart_cloud_subscription(
             "new cloud token", level=logging.INFO
         )
+        await self._async_request_cloud_status()
 
     async def _setup_local(self) -> None:
         """Resolve the device over mDNS, seed state, and start the LAN reader."""
         assert self._local_client is not None
         await self._async_resolve_host()
         raw = await self.hass.async_add_executor_job(self._local_client.get_state)
-        self.async_set_updated_data(SnooData.from_dict(raw))
+        self._on_lan_data(SnooData.from_dict(raw))
         self._start_local()
 
     def _start_local(self) -> None:
@@ -583,6 +592,9 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                 type(cloud_err).__name__,
                 cloud_err,
             )
+            self._mark_unhealthy(
+                f"cloud setup failed: {type(cloud_err).__name__}: {cloud_err}"
+            )
         self._schedule_lan_probe()
 
     def _schedule_lan_probe(self) -> None:
@@ -630,7 +642,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         if self._stop.is_set():
             return
         self._stop_cloud_subscription()
-        self.async_set_updated_data(data)
+        self._on_lan_data(data)
         self._start_local()
         _LOGGER.warning(
             "SNOO %s reachable on the LAN again (host %s); switched back to the "
@@ -753,8 +765,14 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                 type(err).__name__,
                 err,
             )
+            self._mark_unhealthy(f"LAN state poll failed: {type(err).__name__}: {err}")
             self._stream_restart.set()
             return
+        if not self.last_update_success:
+            # The entities are unavailable and the device answers: show it.
+            self._on_lan_data(polled)
+            return
+        self._mark_healthy()
         if before is not None and state_summary(polled) == state_summary(before):
             return
         # The stream may be delivering this very change: give it a moment.
@@ -769,31 +787,61 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             before.state_machine.state.name if before is not None else None,
             polled.state_machine.state.name,
         )
-        self.async_set_updated_data(polled)
+        self._on_lan_data(polled)
         self._stream_restart.set()
 
     async def _async_check_cloud(self) -> None:
-        """Reopen a closed MQTT connection; ask for the status every 15 min."""
+        """Reopen a closed MQTT connection; ask for the status regularly.
+
+        The status is asked for every 15 minutes, or every minute while
+        updates are unconfirmed, so a recovery shows up quickly.
+        """
         task = getattr(self.cloud, "_mqtt_tasks", {}).get(self.device.serialNumber)
         if task is None or task.done():
-            await self._async_restart_cloud_subscription("the MQTT connection closed")
+            reason = "the MQTT connection closed"
+            self._mark_unhealthy(reason)
+            await self._async_restart_cloud_subscription(reason)
+            await self._async_request_cloud_status()
             return
-        now = time.monotonic()
-        if now - self._last_status_request < CLOUD_STATUS_INTERVAL:
+        if self._cloud_status_unsub is not None:
+            return  # still waiting for the answer to the last request
+        interval = (
+            CLOUD_STATUS_INTERVAL
+            if self._unhealthy_since is None
+            else CLOUD_CONNECTION_CHECK_INTERVAL
+        )
+        if time.monotonic() - self._last_status_request < interval:
             return
-        self._last_status_request = now
+        await self._async_request_cloud_status()
+
+    async def _async_request_cloud_status(self, raise_errors: bool = False) -> None:
+        """Ask the device for its status; expect an answer within the timeout.
+
+        A failed request reconnects the subscription, unless ``raise_errors``
+        (at setup, where the failure is the caller's to handle).
+        """
+        if self._cloud_status_unsub is not None:
+            self._cloud_status_unsub()
+            self._cloud_status_unsub = None
+        asked = time.monotonic()
+        self._last_status_request = asked
         try:
             await self.cloud.get_status(self.device)
-        except Exception as err:  # noqa: BLE001 - reconnect on any failure
-            await self._async_restart_cloud_subscription(
-                f"status request failed: {type(err).__name__}: "
-                f"{err.__cause__ or err}"
+        except Exception as err:
+            if raise_errors:
+                raise
+            reason = (
+                f"status request failed: {type(err).__name__}: {err.__cause__ or err}"
             )
+            self._mark_unhealthy(reason)
+            await self._async_restart_cloud_subscription(reason)
+            return
+        if self._stop.is_set() or self.on_local:
             return
 
         async def answer_due(_now: Any) -> None:
             self._cloud_status_unsub = None
-            await self._async_check_cloud_answer(now)
+            await self._async_check_cloud_answer(asked)
 
         self._cloud_status_unsub = async_call_later(
             self.hass, CLOUD_STATUS_TIMEOUT, answer_due
@@ -805,9 +853,72 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             return
         if self._last_cloud_message >= asked:
             return
-        await self._async_restart_cloud_subscription(
-            f"no answer to a status request in {CLOUD_STATUS_TIMEOUT:.0f} s"
+        reason = f"no answer to a status request in {CLOUD_STATUS_TIMEOUT:.0f} s"
+        self._mark_unhealthy(reason)
+        await self._async_restart_cloud_subscription(reason)
+
+    # -- Availability: unavailable only after a grace period -----------------
+
+    @callback
+    def _mark_healthy(self) -> None:
+        """Updates are confirmed to be flowing (a state just arrived)."""
+        if self._unhealthy_since is None:
+            return
+        down = time.monotonic() - self._unhealthy_since
+        self._unhealthy_since = None
+        if self._unavailable_unsub is not None:
+            self._unavailable_unsub()
+            self._unavailable_unsub = None
+        if not self.last_update_success:
+            _LOGGER.warning(
+                "SNOO %s updates are flowing again after %.0f s; its entities "
+                "are available again",
+                self.instance_name,
+                down,
+            )
+        else:
+            _LOGGER.debug(
+                "SNOO %s updates confirmed again after %.0f s",
+                self.instance_name,
+                down,
+            )
+
+    @callback
+    def _mark_unhealthy(self, reason: str) -> None:
+        """Updates are not confirmed; mark unavailable if it lasts the grace.
+
+        The grace period runs from the first problem; later ones only update
+        the reason. Any state that arrives in the meantime cancels it.
+        """
+        self._unhealthy_reason = reason
+        if self._stop.is_set() or self._unhealthy_since is not None:
+            return
+        self._unhealthy_since = time.monotonic()
+        _LOGGER.debug(
+            "SNOO %s updates not confirmed (%s); its entities go unavailable in "
+            "%.0f s unless they resume",
+            self.instance_name,
+            reason,
+            UNAVAILABLE_GRACE,
         )
+        self._unavailable_unsub = async_call_later(
+            self.hass, UNAVAILABLE_GRACE, self._unavailable_due
+        )
+
+    @callback
+    def _unavailable_due(self, _now: Any) -> None:
+        """Timer callback: the grace period ran out without an update."""
+        self._unavailable_unsub = None
+        if self._stop.is_set() or self._unhealthy_since is None:
+            return
+        _LOGGER.warning(
+            "SNOO %s: no updates confirmed for %.0f s (last problem: %s); "
+            "marking its entities unavailable",
+            self.instance_name,
+            time.monotonic() - self._unhealthy_since,
+            self._unhealthy_reason,
+        )
+        self.async_set_update_error(SnooLocalError(self._unhealthy_reason))
 
     def _schedule_token_refresh(self, delay: float | None = None) -> None:
         """(Re)arm the local-token pre-fetch timer."""
@@ -891,19 +1002,23 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
                         _LOGGER.debug("Skipping unparseable SNOO state: %s", raw)
                         continue
                     got_event = True
-                    self.hass.loop.call_soon_threadsafe(
-                        self.async_set_updated_data, data
-                    )
+                    self.hass.loop.call_soon_threadsafe(self._on_lan_data, data)
             except (SnooLocalError, OSError) as err:
                 # OSError covers a refused or timed-out connect and a read
                 # failed by TCP keepalive.
                 last_error = err
-                self.hass.loop.call_soon_threadsafe(self.async_set_update_error, err)
             except Exception as err:  # noqa: BLE001 - never let the reader thread die
                 last_error = err
                 _LOGGER.exception("Unexpected error in SNOO state stream")
             if self._stop.is_set():
                 break
+            if not got_event:
+                self.hass.loop.call_soon_threadsafe(
+                    self._mark_unhealthy,
+                    f"LAN stream: {type(last_error).__name__}: {last_error}"
+                    if last_error
+                    else "LAN stream ended without state",
+                )
             failures = 0 if got_event else failures + 1
             if got_event:
                 token_refetched = False
@@ -966,6 +1081,7 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             "_lan_probe_unsub",
             "_health_unsub",
             "_cloud_status_unsub",
+            "_unavailable_unsub",
         ):
             unsub = getattr(self, name, None)
             if unsub is not None:

@@ -73,7 +73,16 @@ checked on a timer:
 - **Cloud.** Every minute the MQTT connection is checked (locally, no traffic)
   and reopened if it closed; every 15 minutes the device is asked for its
   status, and the connection is reopened if no answer comes within 60 s. It is
-  also reopened after every token refresh, with the new token.
+  also reopened after every token refresh, with the new token. While updates
+  are unconfirmed the device is asked every minute instead, so a recovery
+  shows quickly.
+- **Availability.** A stream error, failed poll, closed connection or
+  unanswered status request starts a 2-minute grace period; any state that
+  arrives cancels it. If none does, the device's entities are marked
+  **unavailable** until the next state arrives. Blips and a LAN-to-cloud switch
+  (under a minute) never show. Recovery is automatic either way. Add
+  `not_from: unavailable` to state triggers that shouldn't fire again when the
+  entities come back.
 
 The local path is **dependency-free** (Python standard library only). The cloud
 fallback uses `python-snoo`, declared as a requirement; Home Assistant installs
@@ -210,7 +219,9 @@ What to look for:
 - **The health checks** log at WARNING when they act: `LAN state poll failed
   (…); restarting the state stream`, `LAN state stream missed an update (stream
   has …, device reports …); restarting the stream`, and `reconnecting the cloud
-  channel: …` with the reason. A failed cloud sign-in refresh logs `cloud token
+  channel: …` with the reason. When the grace period runs out: `no updates
+  confirmed for 120 s (last problem: …); marking its entities unavailable`, and
+  on recovery `updates are flowing again after … s`. A failed cloud sign-in refresh logs `cloud token
   refresh failed (attempt N): …; retrying in … s`; a successful one logs at
   INFO.
 

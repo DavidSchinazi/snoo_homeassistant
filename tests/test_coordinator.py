@@ -428,6 +428,12 @@ def _bare_coordinator(client: _ScriptedClient) -> SnooCoordinator:
     coordinator.switches = []
     coordinator.async_set_updated_data = coordinator.updates.append
     coordinator.async_set_update_error = coordinator.errors.append
+    coordinator.last_update_success = True
+    coordinator._unhealthy_since = None
+    coordinator._unhealthy_reason = ""
+    coordinator._unavailable_unsub = None
+    # Problems are recorded as errors; the grace-period logic is tested apart.
+    coordinator._mark_unhealthy = coordinator.errors.append
     coordinator._request_cloud_switch = lambda n, err: coordinator.switches.append(
         (n, err)
     )
@@ -976,7 +982,8 @@ def test_a_status_request_without_an_answer_reconnects(monkeypatch, caplog) -> N
     coordinator.timers = timers
     _due_check(coordinator, cloud, answer=False)
     assert cloud.subscribes == 2
-    assert cloud.status_requests == 2  # the check's and the reconnect's
+    assert cloud.status_requests == 1  # the next check asks again
+    assert coordinator.errors == ["no answer to a status request in 60 s"]
     assert "no answer to a status request in 60 s" in caplog.text
 
 
@@ -1064,3 +1071,139 @@ def test_an_unreachable_cloud_does_not_refresh(monkeypatch) -> None:  # noqa: AN
     with pytest.raises(SnooAuthError):
         asyncio.run(coordinator._async_fetch_devices())
     assert coordinator._auth.refreshes == 0
+
+
+def test_unconfirmed_updates_ask_the_cloud_every_minute(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+    coordinator._unhealthy_since = coord_mod.time.monotonic()
+
+    async def run() -> None:
+        cloud.start_subscribe(coordinator.device, None)
+        coordinator._last_status_request = (
+            coord_mod.time.monotonic() - CLOUD_CONNECTION_CHECK_INTERVAL - 1
+        )
+        await coordinator._async_check_cloud()
+
+    asyncio.run(run())
+    assert cloud.status_requests == 1
+
+
+def test_a_closed_connection_counts_as_a_problem(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, cloud, _ = _cloud(monkeypatch)
+    asyncio.run(coordinator._async_check_cloud())
+    assert coordinator.errors == ["the MQTT connection closed"]
+
+
+def test_a_lan_stream_failure_counts_as_a_problem() -> None:
+    refused = ConnectionRefusedError(111, "Connection refused")
+    client = _ScriptedClient([[REAL_LOCAL_STATE], refused, [REAL_LOCAL_STATE]])
+    coordinator = _bare_coordinator(client)
+    coordinator._request_cloud_switch = lambda n, err: coordinator._stop.set()
+    original = client.stream_state
+
+    def stream_then_stop(should_stop=None):  # noqa: ANN001
+        yield from original(should_stop)
+        if not client.script:
+            coordinator._stop.set()
+
+    client.stream_state = stream_then_stop
+    coordinator._run_stream()
+    assert coordinator.errors == [
+        "LAN stream: ConnectionRefusedError: [Errno 111] Connection refused"
+    ]
+
+
+# -- Availability: unavailable only after the grace period --------------------
+
+from custom_components.snoo_local.coordinator import (  # noqa: E402
+    CLOUD_CONNECTION_CHECK_INTERVAL,
+    UNAVAILABLE_GRACE,
+)
+
+
+def _graced(monkeypatch) -> tuple[SnooCoordinator, list]:  # noqa: ANN001
+    """A bare coordinator with the real grace logic and recorded timers."""
+    coordinator = _bare_coordinator(_ScriptedClient([]))
+    del coordinator._mark_unhealthy  # the real method
+    timers: list = []
+
+    def fake_call_later(hass, delay, action):  # noqa: ANN001
+        entry = [delay, action, False]
+        timers.append(entry)
+        return lambda: entry.__setitem__(2, True)
+
+    monkeypatch.setattr(coord_mod, "async_call_later", fake_call_later)
+
+    def set_error(err) -> None:  # noqa: ANN001
+        coordinator.errors.append(err)
+        coordinator.last_update_success = False
+
+    def set_data(data) -> None:  # noqa: ANN001
+        coordinator.updates.append(data)
+        coordinator.last_update_success = True
+
+    coordinator.async_set_update_error = set_error
+    coordinator.async_set_updated_data = set_data
+    return coordinator, timers
+
+
+def test_a_problem_marks_unavailable_only_after_the_grace(monkeypatch, caplog) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    coordinator._mark_unhealthy("LAN stream: timed out")
+    coordinator._mark_unhealthy("LAN state poll failed: timed out")
+    assert coordinator.errors == []
+    assert [t[0] for t in timers] == [UNAVAILABLE_GRACE]  # one timer, from the first
+    timers[0][1](None)
+    assert [str(e) for e in coordinator.errors] == ["LAN state poll failed: timed out"]
+    assert "marking its entities unavailable" in caplog.text
+
+
+def test_a_state_within_the_grace_keeps_the_entities_available(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    coordinator._mark_unhealthy("LAN stream: timed out")
+    coordinator._on_lan_data(SnooData.from_dict(REAL_LOCAL_STATE))
+    assert timers[0][2]  # cancelled
+    timers[0][1](None)  # even if it fired anyway
+    assert coordinator.errors == []
+    assert coordinator._unhealthy_since is None
+
+
+def test_a_state_after_the_grace_makes_them_available_again(monkeypatch, caplog) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    coordinator._mark_unhealthy("no answer to a status request in 60 s")
+    timers[0][1](None)
+    assert not coordinator.last_update_success
+    coordinator._on_cloud_data(SnooData.from_dict(REAL_LOCAL_STATE))
+    assert coordinator.last_update_success
+    assert "updates are flowing again" in caplog.text
+
+
+def test_a_lan_poll_while_unavailable_restores_the_entities(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    client = coordinator._local_client
+    coordinator.snoo = SnooLocalCommands(_FakeHass(), client)
+    coordinator.data = SnooData.from_dict(REAL_LOCAL_STATE)
+    coordinator._mark_unhealthy("LAN stream: timed out")
+    timers[0][1](None)
+    asyncio.run(coordinator._async_check_lan())
+    assert coordinator.last_update_success
+    assert len(coordinator.updates) == 1
+    assert coordinator._unhealthy_since is None
+
+
+def test_a_matching_lan_poll_confirms_updates(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    client = coordinator._local_client
+    coordinator.snoo = SnooLocalCommands(_FakeHass(), client)
+    coordinator.data = SnooData.from_dict(REAL_LOCAL_STATE)
+    coordinator._mark_unhealthy("LAN stream: timed out")
+    asyncio.run(coordinator._async_check_lan())
+    assert timers[0][2]
+    assert coordinator.updates == []  # nothing new to show
+
+
+def test_no_grace_timer_after_unload(monkeypatch) -> None:  # noqa: ANN001
+    coordinator, timers = _graced(monkeypatch)
+    coordinator._stop.set()
+    coordinator._mark_unhealthy("LAN stream: timed out")
+    assert timers == []
