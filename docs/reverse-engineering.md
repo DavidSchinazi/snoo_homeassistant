@@ -234,6 +234,66 @@ Non-2xx responses carry a short text body (e.g. `Invalid token format`). The
 integration logs the whole raw reply, headers included, when a command is
 rejected.
 
+The device enforces an explicit allowlist: any other command name gets
+`403 {"status":"error","message":"Command not allowed over local HTTP"}`, so a
+name's presence on the list can be probed without side effects. `send_status`
+is allowed (it triggers a `status_requested` event). `go_to_state` does not
+validate `state`: `"BOGUS"` returned 200 and nothing changed. Probed on
+2026-12-11 (firmware v1.15.08) and **refused**: `set_weaning`,
+`custom_get_history` (both in python-snoo's cloud command list), and every
+guessed settings name — `set_config`, `update_config`, `config_change`,
+`set_settings`, `update_settings`, `get_config`, `get_settings`,
+`sync_settings`, `set_responsiveness[_level]`, `set_volume`,
+`set_minimal_level_volume`, `set_soothing_level_volume`, `set_minimal_level`,
+`set_motion_limiter`, `set_car_ride_mode`, `set_led_brightness`,
+`set_brightness`, `set_audio`, `set_hold`.
+
+## Baby settings (cloud only)
+
+Responsiveness, volume, and the other app settings are stored on the **baby**
+record, not the device: `GET /us/me/v10/babies/{babyId}` (the id is in the
+device's `babyIds`) returns
+
+```json
+"settings": {"responsivenessLevel":"lvl0","minimalLevelVolume":"lvl-2",
+  "soothingLevelVolume":"lvl0","minimalLevel":"baseline","motionLimiter":false,
+  "weaning":false,"carRideMode":false,"daytimeStart":7,"ledBrightnessScale":3}
+```
+
+Without a subscription the app exposes only the two volumes and the motion
+limiter; the rest need one.
+
+- `PATCH /us/me/v10/babies/{babyId}` with a partial `{"settings": {...}}`
+  **saves the free settings** (verified 2026-12-11 on the debug account,
+  `minimalLevelVolume` and `motionLimiter`, then restored). It returns 200 with
+  the whole baby record.
+- Subscription settings are validated but **silently dropped** on an account
+  without a subscription: `responsivenessLevel: "lvl+1"` returned 200 with the
+  value unchanged.
+- Allowed values, from the 400 validation messages:
+
+  | Setting | Values |
+  |---|---|
+  | `minimalLevelVolume` (base-level volume) | `lvl-off`, `lvl-2`, `lvl-1`, `lvl0`, `lvl+1`, `lvl+2` |
+  | `soothingLevelVolume` | `lvl-off`, `lvl0`, `lvl+1`, `lvl+2` |
+  | `motionLimiter` | boolean |
+  | `responsivenessLevel` (subscription) | `lvl-2`, `lvl-1`, `lvl0`, `lvl+1`, `lvl+2` |
+
+- **The SNOO applies a change live, within seconds.** Listening test
+  2026-12-11 on the debug SNOO: session locked at `BASELINE` (`hold: on`, so a
+  cry couldn't change the level), `minimalLevelVolume` `lvl-2` → `lvl+2` by
+  this PATCH alone, and the white noise got audibly louder. (A first try
+  without the lock was confounded: a `cry` event moved it to `LEVEL1` eight
+  seconds after the change.)
+- The device reports nothing about it: the local `/state` stream emitted no
+  `config_change` or any other event, and the state payload carries no volume
+  or settings fields. Reading the current values means polling the baby
+  record.
+- `PUT` on it, `PATCH`/`GET` on `/settings` sub-paths, and `/us/me/v11`,
+  `/hds/me/v11`, `/cs/me/v11` baby routes are all 404. `GET
+  /hds/me/v10/devices/{serial}` is a real route (`1015 Device not found`), not
+  explored further.
+
 ## Try it yourself
 
 From a dev machine (the committed, maintained version of the probe scripts):

@@ -26,6 +26,13 @@ One exception, a core bug fix waiting to go upstream: `event.py` adds
 `restart` event, which core's list leaves out (its translations already have
 it), so the entity raised `ValueError` instead of recording it.
 
+A second exception, a new feature meant for its own upstream PR: the cloud
+settings entities (Starting Level Volume, Soothing Volume, Motion Limiter).
+They are added at the end of `entity.py`, `select.py`, `switch.py` and
+`icons.json` in core's style, on their own `SnooSettingsCoordinator`, and
+leave the core code above them untouched. Their cloud calls live in
+`baby_settings.py`, which belongs in python-snoo's `Baby` class upstream.
+
 If a local feature seems to need an entity change, that's a signal to push the
 change upstream into core instead, or to absorb it in the transport layer below.
 

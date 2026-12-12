@@ -18,9 +18,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .baby_settings import SnooBabySettings
 from .cloud_auth import SnooCloudAuth
 from .const import DOMAIN
-from .coordinator import SnooConfigEntry, SnooCoordinator
+from .coordinator import SnooConfigEntry, SnooCoordinator, SnooSettingsCoordinator
 from .snoo_local import SnooAuthError, fetch_devices, token_fingerprint
 
 _LOGGER = logging.getLogger(__name__)
@@ -114,6 +115,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: SnooConfigEntry) -> None
         coordinators[device.serialNumber] = coordinator
         tasks.append(coordinator.setup())
     await asyncio.gather(*tasks)
+    for coordinator in coordinators.values():
+        if coordinator.device.babyIds:
+            coordinator.settings = SnooSettingsCoordinator(
+                hass,
+                entry,
+                coordinator,
+                SnooBabySettings(
+                    snoo, coordinator.device.babyIds[0], auth.async_refresh
+                ),
+            )
+    # Best effort: a failed first read leaves the settings entities
+    # unavailable until a later poll succeeds; it doesn't fail the setup.
+    await asyncio.gather(
+        *(
+            coordinator.settings.async_refresh()
+            for coordinator in coordinators.values()
+            if coordinator.settings is not None
+        )
+    )
     entry.runtime_data = coordinators
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 

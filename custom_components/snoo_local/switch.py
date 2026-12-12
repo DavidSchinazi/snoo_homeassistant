@@ -13,9 +13,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .baby_settings import SnooSettingsError
 from .const import DOMAIN
 from .coordinator import SnooConfigEntry
-from .entity import SnooDescriptionEntity
+from .entity import SnooDescriptionEntity, SnooSettingsEntity
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -46,6 +47,22 @@ BINARY_SENSOR_DESCRIPTIONS: list[SnooSwitchEntityDescription] = [
 ]
 
 
+@dataclass(frozen=True, kw_only=True)
+class SnooSettingSwitchEntityDescription(SwitchEntityDescription):
+    """Describes a Snoo on/off setting stored in the cloud."""
+
+    setting: str
+
+
+SETTING_SWITCH_DESCRIPTIONS: list[SnooSettingSwitchEntityDescription] = [
+    SnooSettingSwitchEntityDescription(
+        key="motion_limiter",
+        translation_key="motion_limiter",
+        setting="motionLimiter",
+    ),
+]
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: SnooConfigEntry,
@@ -57,6 +74,12 @@ async def async_setup_entry(
         SnooSwitch(coordinator, description)
         for coordinator in coordinators.values()
         for description in BINARY_SENSOR_DESCRIPTIONS
+    )
+    async_add_entities(
+        SnooSettingSwitch(coordinator.settings, description)
+        for coordinator in coordinators.values()
+        if coordinator.settings is not None
+        for description in SETTING_SWITCH_DESCRIPTIONS
     )
 
 
@@ -104,3 +127,36 @@ class SnooSwitch(SnooDescriptionEntity, SwitchEntity):
                 translation_key="switch_off_failed",
                 translation_placeholders={"name": str(self.name)},
             ) from err
+
+
+class SnooSettingSwitch(SnooSettingsEntity, SwitchEntity):
+    """A Snoo on/off setting stored in the cloud."""
+
+    entity_description: SnooSettingSwitchEntityDescription
+
+    @property
+    @override
+    def is_on(self) -> bool | None:
+        """Return True if the setting is on."""
+        value = self.coordinator.data.get(self.entity_description.setting)
+        return value if isinstance(value, bool) else None
+
+    async def _async_set(self, on: bool, translation_key: str) -> None:
+        try:
+            await self.coordinator.async_set({self.entity_description.setting: on})
+        except SnooSettingsError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key=translation_key,
+                translation_placeholders={"name": str(self.name)},
+            ) from err
+
+    @override
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn the setting on."""
+        await self._async_set(True, "switch_on_failed")
+
+    @override
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn the setting off."""
+        await self._async_set(False, "switch_off_failed")

@@ -237,13 +237,15 @@ custom_components/snoo_local/
   cloud_auth.py     keeps the cloud sign-in fresh (replaces python-snoo's refresh timer)
   discovery.py      resolve a device's LAN address from its mDNS name
   snoo_local.py     vendored, dependency-free local SNOO client (cloud auth + local API)
+  baby_settings.py  read and save the settings stored on the cloud's baby record
   const.py          domain
   manifest.json     HA integration metadata
   strings.json, translations/en.json   UI text
-  icons.json, quality_scale.yaml        taken verbatim from core
+  icons.json, quality_scale.yaml        taken from core (icons.json adds the settings entities)
   entity.py, sensor.py, binary_sensor.py, switch.py, select.py, button.py, event.py
-                    entity platforms — taken verbatim from Home Assistant core's snoo integration
-                    (event.py adds the "restart" event type core is missing)
+                    entity platforms — taken from Home Assistant core's snoo integration
+                    (event.py adds the "restart" event type core is missing; entity.py,
+                    select.py and switch.py add the settings entities below the core code)
 tools/
   snoo_cli.py       developer CLI for testing the client from a dev machine
 ```
@@ -263,3 +265,16 @@ or the cloud transparently:
 | Start | button | Start a soothing session |
 | Left / Right safety clip | binary_sensor | Whether each swaddle clip is fastened (diagnostic) |
 | Snoo event | event | Device events (cry, activity press, timer, …) |
+
+Three more control settings that are stored in the Happiest Baby cloud rather
+than on the bassinet, so they always go through the cloud (the SNOO's local API
+has no command for them). A change applies to a running SNOO within seconds.
+The SNOO doesn't report them, so they are re-read every 5 minutes, and at once
+after the SNOO reports a config change. They are the settings the app offers
+without a subscription; the others are not saved for an account without one.
+
+| Entity | Platform | What it does |
+|--------|----------|--------------|
+| Starting Level Volume | select | White-noise volume at the starting level: No Sound / Lowest / Low / Normal / High / Highest |
+| Soothing Volume | select | Volume at the soothing levels: No Sound / Normal / High / Highest |
+| Motion Limiter | switch | The app's Motion Limiter setting, on/off |

@@ -80,6 +80,26 @@
           "level4": "[%key:component::snoo_local::entity::sensor::state::state::level4%]",
           "stop": "[%key:common::state::stopped%]"
         }
+      },
+      "starting_level_volume": {
+        "name": "Starting Level Volume",
+        "state": {
+          "no_sound": "No Sound",
+          "lowest": "Lowest",
+          "low": "Low",
+          "normal": "Normal",
+          "high": "High",
+          "highest": "Highest"
+        }
+      },
+      "soothing_volume": {
+        "name": "Soothing Volume",
+        "state": {
+          "no_sound": "[%key:component::snoo_local::entity::select::starting_level_volume::state::no_sound%]",
+          "normal": "[%key:component::snoo_local::entity::select::starting_level_volume::state::normal%]",
+          "high": "[%key:component::snoo_local::entity::select::starting_level_volume::state::high%]",
+          "highest": "[%key:component::snoo_local::entity::select::starting_level_volume::state::highest%]"
+        }
       }
     },
     "sensor": {
@@ -107,6 +127,9 @@
       },
       "sticky_white_noise": {
         "name": "Sleepytime sounds"
+      },
+      "motion_limiter": {
+        "name": "Motion Limiter"
       }
     }
   },

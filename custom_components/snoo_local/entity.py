@@ -2,12 +2,13 @@
 
 from typing import override
 
+from homeassistant.const import EntityCategory
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import SnooCoordinator
+from .coordinator import SnooCoordinator, SnooSettingsCoordinator
 
 
 class SnooDescriptionEntity(CoordinatorEntity[SnooCoordinator]):
@@ -36,3 +37,30 @@ class SnooDescriptionEntity(CoordinatorEntity[SnooCoordinator]):
     def available(self) -> bool:
         """Return if entity is available."""
         return self.coordinator.data is not None and super().available
+
+
+class SnooSettingsEntity(CoordinatorEntity[SnooSettingsCoordinator]):
+    """Defines a Snoo entity for a setting stored in the cloud."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator: SnooSettingsCoordinator,
+        description: EntityDescription,
+    ) -> None:
+        """Initialize the Snoo settings entity."""
+        super().__init__(coordinator)
+        device = coordinator.device_coordinator.device
+        self.entity_description = description
+        self._attr_unique_id = (
+            f"{coordinator.device_coordinator.device_unique_id}_{description.key}"
+        )
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_coordinator.device_unique_id)},
+            name=device.name,
+            manufacturer="Happiest Baby",
+            model="Snoo",
+            serial_number=device.serialNumber,
+        )

@@ -4,6 +4,29 @@
       "start_snoo": {
         "default": "mdi:play"
       }
+    },
+    "select": {
+      "starting_level_volume": {
+        "default": "mdi:volume-high",
+        "state": {
+          "no_sound": "mdi:volume-off",
+          "lowest": "mdi:volume-low",
+          "low": "mdi:volume-low",
+          "normal": "mdi:volume-medium"
+        }
+      },
+      "soothing_volume": {
+        "default": "mdi:volume-high",
+        "state": {
+          "no_sound": "mdi:volume-off",
+          "normal": "mdi:volume-medium"
+        }
+      }
+    },
+    "switch": {
+      "motion_limiter": {
+        "default": "mdi:speedometer-slow"
+      }
     }
   }
 }

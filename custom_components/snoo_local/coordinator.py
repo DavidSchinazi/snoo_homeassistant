@@ -23,6 +23,7 @@ import functools
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Any
 
 from python_snoo.containers import SnooData, SnooDevice
@@ -32,9 +33,10 @@ from python_snoo.snoo import Snoo
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 import logging
 
+from .baby_settings import SnooBabySettings, SnooSettingsError
 from .cloud_auth import SnooCloudAuth
 from .discovery import async_resolve_host
 from .snoo_local import (
@@ -58,6 +60,10 @@ RECONNECT_DELAY = 5.0
 # state at once, so an attempt with no event is a failed one. With the 10 s
 # connect timeout and RECONNECT_DELAY this is well under a minute of retrying.
 LAN_FAILURES_BEFORE_CLOUD = 3
+
+# How often the baby settings are re-read from the cloud. The SNOO doesn't
+# report them, so a change made in the app shows up within this long.
+SETTINGS_POLL_INTERVAL = timedelta(minutes=5)
 
 # How long the reader thread waits for a token re-fetch from the cloud before
 # giving up on it.
@@ -406,6 +412,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self._auth = auth
         if auth is not None:
             auth.add_listener(self._async_cloud_tokens_refreshed)
+        # The cloud settings of this SNOO's baby, set up by async_setup_entry.
+        self.settings: SnooSettingsCoordinator | None = None
 
     @property
     def on_local(self) -> bool:
@@ -1088,6 +1096,8 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
         self._cancel_timers()
         if self._thread is not None:
             await self.hass.async_add_executor_job(self._thread.join, 5.0)
+        if self.settings is not None:
+            await self.settings.async_shutdown()
         await super().async_shutdown()
 
     def _cancel_timers(self) -> None:
@@ -1103,3 +1113,80 @@ class SnooCoordinator(DataUpdateCoordinator[SnooData]):
             if unsub is not None:
                 unsub()
                 setattr(self, name, None)
+
+
+class SnooSettingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """The cloud settings of the baby a SNOO belongs to.
+
+    The SNOO doesn't report its settings, so they are polled from the cloud,
+    and re-read early when the SNOO reports a ``config_change`` event. A failed
+    read marks the settings entities unavailable until a later one succeeds.
+    """
+
+    config_entry: SnooConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: SnooConfigEntry,
+        device_coordinator: SnooCoordinator,
+        api: SnooBabySettings,
+    ) -> None:
+        super().__init__(
+            hass,
+            name=f"{device_coordinator.device.name} settings",
+            config_entry=entry,
+            logger=_LOGGER,
+            update_interval=SETTINGS_POLL_INTERVAL,
+        )
+        self.device_coordinator = device_coordinator
+        self.api = api
+        self._last_config_change: int | None = None
+        self._unsub_device: CALLBACK_TYPE | None = (
+            device_coordinator.async_add_listener(self._on_device_update)
+        )
+
+    @callback
+    def _on_device_update(self) -> None:
+        data = self.device_coordinator.data
+        if (
+            data is None
+            or data.event != "config_change"
+            or data.event_time_ms == self._last_config_change
+        ):
+            return
+        self._last_config_change = data.event_time_ms
+        self.hass.async_create_task(self.async_request_refresh())
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            return await self.api.async_get()
+        except SnooSettingsError as err:
+            raise UpdateFailed(str(err)) from err
+
+    async def async_set(self, changes: dict[str, Any]) -> None:
+        """Save ``changes`` to the cloud; raises :class:`SnooSettingsError`."""
+        try:
+            settings = await self.api.async_set(changes)
+        except SnooSettingsError as err:
+            _LOGGER.warning(
+                "SNOO %s: saving settings %s failed: %s",
+                self.device_coordinator.instance_name,
+                changes,
+                err,
+            )
+            # Show what the cloud really has, whatever went wrong.
+            await self.async_request_refresh()
+            raise
+        self.async_set_updated_data(settings)
+
+    async def async_shutdown(self) -> None:
+        """Stop following the device coordinator, then tear down.
+
+        Safe to call twice: the device coordinator calls it, and so does Home
+        Assistant when the config entry unloads.
+        """
+        if self._unsub_device is not None:
+            self._unsub_device()
+            self._unsub_device = None
+        await super().async_shutdown()
